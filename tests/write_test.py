@@ -57,10 +57,10 @@ async def main() -> int:  # noqa: C901
     watch.__enter__()
     app = rc.create_application(om)
     app.Visible = 1
-    app.Interactive = 1  # como el Robot de un usuario: si el servidor no lo gestiona, Robot preguntará
-    app.Project.New(om.IRobotProjectType.I_PT_FRAME_3D)
     while rc.robot_starting():
         time.sleep(2)
+    app.Interactive = 1  # como el Robot de un usuario: si el servidor no lo gestiona, Robot preguntará
+    app.Project.New(om.IRobotProjectType.I_PT_FRAME_3D)
     saved = os.path.join(tempfile.gettempdir(), "robot_mcp_write_test.rtd")
     for leftover in (saved, saved + ".bak"):
         if os.path.exists(leftover):

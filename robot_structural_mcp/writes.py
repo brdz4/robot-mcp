@@ -30,6 +30,7 @@ from .robot_com import (
     non_interactive,
     num,
     on_robot,
+    MAX_EXPLICIT_NUMBERS,
     parse_selection,
     project_labels,
     section_item,
@@ -236,8 +237,48 @@ def _resolve(s: Session, obj_type: Any, text: str, what: str) -> tuple[Any, int,
     count = selection.Count
     if count == 0:
         raise ToolError(f"Ninguno de los {what} '{text}' existe en el modelo.")
-    requested = sum((last - first) // step + 1 for first, last, step in parse_selection(text))
-    return selection, count, max(0, requested - count)
+    requested: set[int] = set()
+    for first, last, step in parse_selection(text):
+        if (last - first) // step >= MAX_EXPLICIT_NUMBERS:
+            raise ToolError("Divide la selección de escritura en tramos más pequeños.")
+        requested.update(range(first, last + 1, step))
+        if len(requested) > MAX_EXPLICIT_NUMBERS:
+            raise ToolError("Demasiados elementos distintos para una escritura.")
+    actual = {int(selection.Get(i)) for i in range(1, count + 1)}
+    if not actual <= requested or len(actual) != count:
+        raise ToolError("Robot devolvió identificadores inesperados. No se aplicó el cambio.")
+    return selection, count, len(requested - actual)
+
+
+_LoadWriter = Callable[[list[tuple[int, Any]]], None]
+
+
+def _apply_loads(records: Any, writers: list[_LoadWriter], user_records: Callable[[], int], before: int) -> dict[str, int]:
+    created: list[tuple[int, Any]] = []
+    try:
+        for write in writers:
+            write(created)
+        after = user_records()
+        if after != before + len(writers):
+            raise ToolError(f"Se esperaban {before + len(writers)} cargas y hay {after}.")
+        return {"records_after": after}
+    except Exception as exc:
+        pending = []
+        for index, record in reversed(created):
+            try:
+                if records.Get(index) != record:
+                    pending.append(index)
+                    continue
+                records.Delete(index)
+            except Exception:
+                pending.append(index)
+        try:
+            restored = user_records() == before
+        except Exception:
+            restored = False
+        if pending or not restored:
+            raise ToolError(f"Reversión incompleta. Revisa el caso antes de repetir. Índices sin confirmar: {pending}. Error: {exc}") from exc
+        raise ToolError(f"Falló el lote. Se retiraron {len(created)} cargas del lote. Revisa los resultados. Error: {exc}") from exc
 
 
 def _free_numbers(server: Any, reserved: set[int]) -> Callable[[], int]:
@@ -798,12 +839,14 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
 
             before = user_records()
             described: list[dict[str, Any]] = []
-            writers: list[Callable[[], None]] = []
+            writers: list[_LoadWriter] = []
             kinds = om.IRobotLoadRecordType
 
-            def writer(kind: Any, values: dict[Any, float], targets: Any | None) -> Callable[[], None]:
-                def write() -> None:
-                    record = records.Get(records.New(kind))
+            def writer(kind: Any, values: dict[Any, float], targets: Any | None) -> _LoadWriter:
+                def write(created: list[tuple[int, Any]]) -> None:
+                    index = records.New(kind)
+                    record = records.Get(index)
+                    created.append((index, record))
                     for key, value in values.items():
                         record.SetValue(int(key), value)
                     if targets is not None:
@@ -852,12 +895,7 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
             plan = {"case": {"number": case, "name": table[case][0]}, "records_before": before, "loads": described}
 
             def apply() -> dict[str, Any]:
-                for write in writers:
-                    write()
-                after = user_records()
-                if after != before + len(writers):
-                    raise ToolError(f"El caso tiene {after} cargas y se esperaban {before + len(writers)}; revísalo en Robot.")
-                return {"records_after": after}
+                return _apply_loads(records, writers, user_records, before)
 
             return _execute(s, dry_run=dry_run, discard_results=discard_results, plan=plan, apply=apply)
 

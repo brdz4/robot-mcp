@@ -194,12 +194,14 @@ activo**: no lo ejecutes con un modelo real sin guardar.
 
 ```bash
 .venv\Scripts\python.exe tests\offline_test.py
+.venv\Scripts\python.exe tests\regression_test.py -v
 ```
 
 Prueba sin Robot del marcador de modo no interactivo (incluida la escritura simultánea desde
 otro chat), del hilo COM ocupado tras un plazo vencido, de la validación estricta de casos, del
 filtro de cargas generadas, del generador de combinaciones NEC y de las fórmulas ACI contra
-cálculos a mano (6 pruebas, segundos).
+cálculos a mano. Las regresiones cubren la cancelación en cola, el bloqueo de sesión,
+las selecciones y la reversión de cargas. GitHub Actions ejecuta ambas suites antes de publicar.
 
 ```bash
 .venv\Scripts\python.exe tests\panel_test.py
@@ -236,7 +238,14 @@ valían; si se quiere repetir, hay que generar preguntas nuevas sobre el estado 
 
 - **Selecciones e idioma.** La sintaxis de selección de Robot depende del idioma: `1to4` en inglés
   es `1A4` en español, y en español `1to4` selecciona *todo*. El servidor acepta `1to10`, `1A10`,
-  `1to20By2` y los traduce (`Session._from_text`). No llames a `FromText` directamente.
+  `1to20By2` y los traduce (`Session._from_text`). Usa espacios para enumerar elementos (`1 5`).
+  Para escribir se verifican hasta 20 000 identificadores distintos por selección.
+- **Escrituras.** Si vence el plazo en cola, se cancela la solicitud. Si ya comenzó,
+  comprueba el modelo antes de repetirla. Las sesiones MCP de un mismo escritorio Windows
+  se excluyen durante cada llamada COM, incluidas las lecturas.
+- **Lotes de cargas.** Ante un fallo se intenta retirar en orden inverso cada registro
+  creado que siga en su posición original. Si se informa de una reversión incompleta,
+  revisa el caso antes de continuar. La reversión no recupera resultados invalidados.
 - **Conexión.** `RobotApplicationClass()` tumba el proceso con pythonnet 3. Se instancia por
   ProgID (`create_application`).
 - **Un solo hilo.** Toda llamada COM pasa por `on_robot`; el SDK ejecuta las herramientas en un pool.

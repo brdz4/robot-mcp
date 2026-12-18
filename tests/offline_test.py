@@ -1,7 +1,6 @@
 """Prueba sin Robot: marcador no interactivo, hilo COM ocupado, casos estrictos, combinaciones NEC y ACI.
 
-Uso:  .venv\\Scripts\\python.exe tests\\offline_test.py   (no abre Robot; no la ejecutes mientras
-un servidor esté escribiendo en Robot, porque usa el mismo archivo marcador)
+Uso:  .venv\\Scripts\\python.exe tests\\offline_test.py
 """
 
 from __future__ import annotations
@@ -9,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -119,7 +119,9 @@ def test_aci() -> None:
     assert design.required_rho([(9e6, 0, 0)], 400, 400, 60, 3, 28, 420) is None
 
 
-test_marker()
+with tempfile.TemporaryDirectory() as directory:
+    rc._INTERACTIVE_MARKER = os.path.join(directory, "test.marker")
+    test_marker()
 asyncio.run(test_busy())
 test_strict_cases()
 test_generated_records()

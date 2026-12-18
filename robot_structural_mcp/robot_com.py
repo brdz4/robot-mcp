@@ -135,14 +135,14 @@ def create_application(om: Any) -> Any:
 # ---------- selecciones ----------
 
 _WORD = r"[^\W\d_]+"  # palabra clave de rango/paso en cualquier idioma: to, A, By, CA…
-_SEL_TOKEN = re.compile(rf"^(\d+)(?:{_WORD}(\d+)(?:{_WORD}(\d+))?)?$")
+_SEL_TOKEN = re.compile(r"^([1-9]\d*)(?:(?:to|a)([1-9]\d*)(?:(?:by|ca)([1-9]\d*))?)?$", re.I)
 _SEL_SPACED = re.compile(rf"(\d)\s+({_WORD})\s+(?=\d)")
 _RANGE_IN_TEXT = re.compile(rf"\d({_WORD})\d")
 _RANGE_ANY = re.compile(rf"(\d+){_WORD}(\d+)(?:{_WORD}(\d+))?")
 
 
 def parse_selection(text: str) -> list[tuple[int, int, int]]:
-    """'1to10By2 15' -> [(1, 10, 2), (15, 15, 1)]. Acepta la palabra clave de cualquier idioma."""
+    """'1to10By2 15' -> [(1, 10, 2), (15, 15, 1)]. Acepta to/By y A/CA."""
     ranges = []
     for token in re.split(r"[\s,;]+", _SEL_SPACED.sub(r"\1\2", text.strip())):
         if not token:
@@ -157,6 +157,8 @@ def parse_selection(text: str) -> list[tuple[int, int, int]]:
                 "separados por espacios. Para todos los elementos, omite la selección."
             )
         ranges.append((first, last, step))
+    if not ranges:
+        raise ToolError("La selección no contiene números.")
     return ranges
 
 
@@ -463,12 +465,35 @@ def _translate(exc: Exception) -> ToolError:
     )
 
 
+@contextmanager
+def _session_lock() -> Iterator[None]:
+    # El mutex de Windows se libera incluso si el proceso termina abruptamente.
+    import clr  # noqa: F401
+    from System.Threading import AbandonedMutexException, Mutex
+
+    mutex = Mutex(False, r"Local\RobotStructuralMCP_COM")
+    try:
+        try:
+            acquired = mutex.WaitOne(0)
+        except AbandonedMutexException:
+            acquired = True
+        if not acquired:
+            raise ToolError("Otro chat está usando Robot. Espera a que termine.")
+        try:
+            yield
+        finally:
+            mutex.ReleaseMutex()
+    finally:
+        mutex.Dispose()
+
+
 def _run(fn: Callable[[Session], T], need_project: bool) -> T:
     try:
-        session = Session(_load_om(), _connect())
-        if need_project:
-            session.require_project()
-        return fn(session)
+        with _session_lock():
+            session = Session(_load_om(), _connect())
+            if need_project:
+                session.require_project()
+            return fn(session)
     except ToolError:
         raise
     except Exception as exc:  # COMException y demás errores .NET llegan como excepciones Python
@@ -488,16 +513,33 @@ async def on_robot(fn: Callable[[Session], T], *, need_project: bool = True, tim
             "o un diálogo abierto en Robot). Espera a que termine y reintenta."
         )
     limit = timeout or CALL_TIMEOUT_S
-    future = asyncio.get_running_loop().run_in_executor(_com_thread, _run, fn, need_project)
+    deadline = time.monotonic() + limit
+
+    def dispatch() -> T:
+        if time.monotonic() >= deadline:
+            raise ToolError("Plazo agotado en cola. La operación no se inició.")
+        return _run(fn, need_project)
+
+    job = _com_thread.submit(dispatch)
+    future = asyncio.wrap_future(job)
     try:
-        # shield: al vencer el plazo el hilo sigue trabajando; el futuro debe reflejarlo, no quedar cancelado
-        return await asyncio.wait_for(asyncio.shield(future), limit)
-    except asyncio.TimeoutError:
-        _overdue = future
-        raise ToolError(
-            f"Robot no respondió en {limit:.0f} s y la llamada sigue en curso. Suele ser un cálculo largo o un "
-            "diálogo modal abierto en Robot: deja que termine o ciérralo, y reintenta."
-        ) from None
+        done, _ = await asyncio.wait([future], timeout=limit)
+    except asyncio.CancelledError:
+        if not job.cancel() and not job.done():
+            _overdue = job
+        future.cancel()
+        raise
+    if done:
+        return future.result()
+    cancelled = job.cancel()
+    future.cancel()
+    if cancelled:
+        raise ToolError("Plazo agotado en cola. La operación no se inició.")
+    _overdue = job
+    raise ToolError(
+        f"Robot no respondió en {limit:g} s. La llamada sigue en curso o acaba de terminar. "
+        "Comprueba el estado del modelo antes de repetir una escritura."
+    )
 
 
 # ---------- utilidades de formato ----------
