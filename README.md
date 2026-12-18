@@ -166,6 +166,8 @@ Con Robot cerrado comprueba el arranque y los errores; con un modelo abierto mue
 .venv\Scripts\python.exe tests\state_test.py
 ```
 
+También puedes ejecutar `tests\autostart_test.py` con Robot cerrado para comprobar el arranque desde `robot_health` y provocar un fallo controlado en un lote de cargas. Verifica que quede solo la carga anterior.
+
 Prueba de estados, con Robot **cerrado**: abre su propio Robot, crea un pórtico de 2 pisos, lo
 calcula y contrasta reacciones con el peso calculado a mano, lo desactualiza, cierra y reabre
 Robot con el servidor en marcha, y al final lo cierra sin guardar (31 comprobaciones, ~3 min).
@@ -243,7 +245,7 @@ valían; si se quiere repetir, hay que generar preguntas nuevas sobre el estado 
 - **Escrituras.** Si vence el plazo en cola, se cancela la solicitud. Si ya comenzó,
   comprueba el modelo antes de repetirla. Las sesiones MCP de un mismo escritorio Windows
   se excluyen durante cada llamada COM, incluidas las lecturas.
-- **Lotes de cargas.** Ante un fallo se intenta retirar en orden inverso cada registro
+- **Lotes de cargas.** Durante la escritura se marca temporalmente la descripción de cada carga nueva y se restaura al terminar. Ante un fallo se intenta retirar en orden inverso cada registro
   creado que siga en su posición original. Si se informa de una reversión incompleta,
   revisa el caso antes de continuar. La reversión no recupera resultados invalidados.
 - **Conexión.** `RobotApplicationClass()` tumba el proceso con pythonnet 3. Se instancia por

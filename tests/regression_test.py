@@ -75,18 +75,21 @@ class RegressionTests(unittest.TestCase):
             self.assertTrue(pool.submit(enter).result(5))
 
     def test_rollback(self):
-        original = object()
+        original = SimpleNamespace(Description="previa")
         rows = [original]
         records = SimpleNamespace(Get=lambda i: rows[i-1], Delete=lambda i: rows.pop(i-1))
         def add(created):
-            rows.append(object())
-            created.append((len(rows), rows[-1]))
+            rows.append(SimpleNamespace(Description="nueva"))
+            writes._track_load(records, len(rows), created)
         def fail(created):
             add(created)
             raise ValueError("SetValue")
         with self.assertRaisesRegex(rc.ToolError, "retiraron 2"):
             writes._apply_loads(records, [add, fail], lambda: len(rows), 1)
         self.assertEqual(rows, [original])
+        writes._apply_loads(records, [add], lambda: len(rows), 1)
+        self.assertEqual(rows.pop().Description, "nueva")
+
         def changed(created):
             add(created)
             rows.reverse()

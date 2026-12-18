@@ -17,6 +17,7 @@ import math
 import os
 import time
 from typing import Annotated, Any, Callable, Literal, Union
+from uuid import uuid4
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -250,23 +251,39 @@ def _resolve(s: Session, obj_type: Any, text: str, what: str) -> tuple[Any, int,
     return selection, count, len(requested - actual)
 
 
-_LoadWriter = Callable[[list[tuple[int, Any]]], None]
+_CreatedLoads = list[tuple[int, str, str]]
+_LoadWriter = Callable[[_CreatedLoads], None]
+
+
+def _track_load(records: Any, index: int, created: _CreatedLoads) -> Any:
+    # Robot devuelve proxies COM distintos al releer el mismo registro.
+    record = records.Get(index)
+    original = record.Description or ""
+    marker = "MCP-" + uuid4().hex
+    created.append((index, marker, original))
+    record.Description = marker
+    return record
 
 
 def _apply_loads(records: Any, writers: list[_LoadWriter], user_records: Callable[[], int], before: int) -> dict[str, int]:
-    created: list[tuple[int, Any]] = []
+    created: _CreatedLoads = []
     try:
         for write in writers:
             write(created)
         after = user_records()
         if after != before + len(writers):
             raise ToolError(f"Se esperaban {before + len(writers)} cargas y hay {after}.")
+        for index, marker, original in created:
+            record = records.Get(index)
+            if record.Description != marker:
+                raise ToolError(f"Cambió la carga {index} durante la escritura.")
+            record.Description = original
         return {"records_after": after}
     except Exception as exc:
         pending = []
-        for index, record in reversed(created):
+        for index, marker, _ in reversed(created):
             try:
-                if records.Get(index) != record:
+                if records.Get(index).Description != marker:
                     pending.append(index)
                     continue
                 records.Delete(index)
@@ -843,10 +860,9 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
             kinds = om.IRobotLoadRecordType
 
             def writer(kind: Any, values: dict[Any, float], targets: Any | None) -> _LoadWriter:
-                def write(created: list[tuple[int, Any]]) -> None:
+                def write(created: _CreatedLoads) -> None:
                     index = records.New(kind)
-                    record = records.Get(index)
-                    created.append((index, record))
+                    record = _track_load(records, index, created)
                     for key, value in values.items():
                         record.SetValue(int(key), value)
                     if targets is not None:
