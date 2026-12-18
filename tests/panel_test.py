@@ -48,7 +48,7 @@ async def call(client: Client, name: str, args: dict) -> tuple[bool, object]:
 async def main() -> int:
     if rc.robot_process_count() != 0:
         sys.exit("Hay un Robot abierto. Ciérralo: esta prueba abre el suyo y lo cierra sin guardar.")
-    app = rc.create_application(om)
+    app = rc.start_application(om)
     app.Visible = 1
     app.Interactive = 0
     fixture = subprocess.run([sys.executable, str(ROOT / "tests" / "make_fixture.py")], capture_output=True, text=True)

@@ -279,6 +279,13 @@ valían; si se quiere repetir, hay que generar preguntas nuevas sobre el estado 
   consulta.
 - **Resultados desactualizados.** Con estado `OUT_OF_DATE` la API no entrega resultados
   (`Results.Available` es falso); las herramientas lo dicen y piden recalcular.
+- **Inicio automático en Windows.** Con `ROBOT_MCP_AUTOSTART=1` y en las pruebas de
+  integración, el Explorador abre el acceso directo de Robot del menú Inicio o, si falta,
+  el ejecutable junto a la DLL. Se necesita una sesión de escritorio. El servidor espera
+  a que arranque una sola instancia antes de conectar por COM. Así se evita el fallo
+  observado en Robot 2026 al iniciar directamente desde la terminal, cuando el agente
+  de licencias se cerraba y COM devolvía `0x80004005`. Si Robot también falla al abrirlo
+  manualmente, revisa el registro de Autodesk Licensing Service.
 - **Arranque de Robot.** Si se pide `Robot.Application` mientras Robot arranca (medido a los 2, 5 y
   ~15 s; a los 45 s ya no), Windows abre otra instancia oculta que se queda viva. Por eso el
   servidor no conecta con un Robot abierto hace menos de `ROBOT_MCP_STARTUP_GRACE` segundos

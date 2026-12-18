@@ -64,7 +64,7 @@ async def main() -> int:  # noqa: C901
     check([nec.p_delta_class(q) for q in (0.05, 0.10, 0.30, 0.31)] == ["DESPRECIABLE", "AMPLIFICAR", "AMPLIFICAR", "INESTABLE"], "clases de P-Δ en los umbrales 0.10 y 0.30")
     if rc.robot_process_count() != 0:
         sys.exit("Hay un Robot abierto. Ciérralo: esta prueba abre el suyo y lo cierra sin guardar.")
-    app = rc.create_application(om)
+    app = rc.start_application(om)
     app.Visible = 1
     app.Interactive = 0
     fixture = subprocess.run([sys.executable, str(ROOT / "tests" / "make_fixture.py"), "--no-panel"], capture_output=True, text=True)

@@ -55,16 +55,14 @@ async def main() -> int:  # noqa: C901
         sys.exit("Hay un Robot abierto. Ciérralo: esta prueba abre el suyo y lo cierra sin guardar.")
     watch = DialogWatch(rc.robot_pids)
     watch.__enter__()
-    app = rc.create_application(om)
+    app = rc.start_application(om)
     app.Visible = 1
     while rc.robot_starting():
         time.sleep(2)
     app.Interactive = 1  # como el Robot de un usuario: si el servidor no lo gestiona, Robot preguntará
     app.Project.New(om.IRobotProjectType.I_PT_FRAME_3D)
-    saved = os.path.join(tempfile.gettempdir(), "robot_mcp_write_test.rtd")
-    for leftover in (saved, saved + ".bak"):
-        if os.path.exists(leftover):
-            os.remove(leftover)
+    directory = tempfile.TemporaryDirectory()
+    saved = os.path.join(directory.name, "robot_mcp_write_test.rtd")
 
     params = StdioServerParameters(command=sys.executable, args=["-m", "robot_structural_mcp.server"], cwd=str(ROOT))
     async with Client(params) as client:
@@ -233,6 +231,7 @@ async def main() -> int:  # noqa: C901
     for leftover in (saved, saved + ".bak"):
         if os.path.exists(leftover):
             os.remove(leftover)
+    directory.cleanup()
     watch.__exit__()
     questions = [item for item in watch.seen if "&Sí" in item[3] or "&No" in item[3]]
     check(not questions, f"Robot no hizo ninguna pregunta ({len(watch.seen)} ventanas informativas)")

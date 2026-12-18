@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import subprocess
 import sys
 import time
@@ -64,7 +63,7 @@ async def main() -> int:
     print("== 0. abrir Robot por COM (una sola instancia) y crear el pórtico")
     watch = DialogWatch(rc.robot_pids)
     watch.__enter__()
-    app = rc.create_application(om)
+    app = rc.start_application(om)
     app.Visible = 1
     # Interactive = 0: Robot no pregunta. Con 1, modificar un modelo calculado abre el diálogo
     # "Los resultados de cálculos pueden desactualizarse. ¿Desea continuar?" y la llamada COM
@@ -77,7 +76,6 @@ async def main() -> int:
     project = app.Project
     if rc.robot_process_count() != 1 or project.FileName or project.Structure.Nodes.GetAll().Count != 12:
         sys.exit("No quedó una única instancia con el pórtico de prueba; se aborta sin tocar nada.")
-    robot_exe = os.path.join(os.path.dirname(rc.interop_path()), "robot.exe")
     while rc.robot_starting():  # el servidor no conecta con un Robot recién abierto
         time.sleep(2)
 
@@ -168,7 +166,7 @@ async def main() -> int:
 
         print("== 5. Robot reabierto: el mismo servidor debe reconectar")
         # Se abre como lo haría el usuario y se llama al servidor DURANTE el arranque.
-        subprocess.Popen([robot_exe])
+        rc.launch_robot()
         ready, saw_starting, max_processes, last = False, False, 0, ""
         t0 = time.time()
         while time.time() - t0 < 150:

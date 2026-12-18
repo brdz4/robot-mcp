@@ -13,6 +13,28 @@ from robot_structural_mcp import robot_com as rc, writes
 
 
 class RegressionTests(unittest.TestCase):
+    def test_startup_exit(self):
+        with (
+            patch.object(rc, "launch_robot", return_value=7),
+            patch.object(rc, "robot_starting", return_value=False),
+            patch.object(rc, "robot_pids", return_value=set()),
+            patch.object(rc, "create_application") as activate,
+        ):
+            with self.assertRaisesRegex(rc.ToolError, "se cerró"):
+                rc.start_application(None)
+            activate.assert_not_called()
+
+    def test_startup_active_project(self):
+        app = SimpleNamespace(Project=SimpleNamespace(IsActive=True))
+        with (
+            patch.object(rc, "launch_robot", return_value=7),
+            patch.object(rc, "robot_starting", return_value=False),
+            patch.object(rc, "robot_pids", return_value={7}),
+            patch.object(rc, "create_application", return_value=app),
+        ):
+            with self.assertRaisesRegex(rc.ToolError, "proyecto activo"):
+                rc.start_application(None)
+
     def test_selection(self):
         for text in ("1y5", "1o5", "1 y 5", "1to5foo2", ",", "1to3By0"):
             with self.assertRaises(rc.ToolError):

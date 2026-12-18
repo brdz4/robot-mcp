@@ -12,10 +12,12 @@ import glob
 import logging
 import os
 import re
+import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -116,6 +118,50 @@ def _kill_spawned(pids: set[int]) -> None:
                 log.warning("Cerrada la instancia oculta de Robot %d abierta por la activación COM", pid)
         except Exception:
             log.exception("No se pudo cerrar la instancia oculta %d", pid)
+
+
+def launch_robot() -> int:
+    """Abre Robot desde el escritorio de Windows antes de conectar por COM."""
+    if robot_pids():
+        raise ToolError("Ya hay una instancia de Robot abierta.")
+    exe = Path(interop_path()).with_name("robot.exe")
+    product = exe.parent.parent.name
+    # El entorno mínimo del cliente MCP no incluye ProgramData.
+    from System import Environment
+
+    programs = Path(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms))
+    shortcut = programs / product / (product.removeprefix("Autodesk ") + ".lnk")
+    target = shortcut if shortcut.is_file() else exe
+    if not target.is_file():
+        raise ToolError("No se encontró el ejecutable de Robot. Abre Robot desde Inicio.")
+    # El agente de licencias puede fallar al heredar el entorno del cliente MCP.
+    explorer = Path(os.environ["SystemRoot"]) / "explorer.exe"
+    subprocess.Popen([str(explorer), str(target)])
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        pids = robot_pids()
+        if len(pids) == 1:
+            return next(iter(pids))
+        if pids:
+            raise ToolError("Arrancó más de una instancia de Robot.")
+        time.sleep(0.5)
+    raise ToolError("Robot no apareció en 30 s. Comprueba el inicio de Autodesk desde Windows.")
+
+
+def start_application(om: Any) -> Any:
+    """Arranque en frío. No activar COM si Robot se cerró durante la carga."""
+    pid = launch_robot()
+    deadline = time.monotonic() + STARTUP_GRACE_S + 30
+    while robot_starting():
+        if time.monotonic() >= deadline or robot_pids() != {pid}:
+            raise ToolError("Robot no terminó de iniciar. Revisa Autodesk Licensing Agent.")
+        time.sleep(1)
+    if robot_pids() != {pid}:
+        raise ToolError("Robot se cerró o cambió durante el inicio. Revisa Autodesk Licensing Agent.")
+    app = create_application(om)
+    if robot_pids() != {pid} or app.Project.IsActive:
+        raise ToolError("Instancia inesperada o proyecto activo al iniciar Robot. Se cancela la operación.")
+    return app
 
 
 def create_application(om: Any) -> Any:
@@ -437,7 +483,7 @@ def _connect() -> Any:
             _app = None
     if running and robot_starting():
         raise ToolError(STARTING_MESSAGE)
-    app = create_application(om)
+    app = create_application(om) if running else start_application(om)
     if not running:
         app.Visible = 1
         app.Interactive = 1
