@@ -44,10 +44,8 @@ abierto. El README explica cada una.
 
 ## Ideas para empezar
 
-- Tensiones en barras y flecha diferida (ACI 24.2.4).
-- Definir espectros y casos sísmicos, espesores y modelos de cálculo de panel.
-- Diseño por capacidad: cortante por momentos probables y columna fuerte-viga débil (ACI 18).
-- Secciones prefabricadas (dobles T) en el cálculo de cuantías.
+- Consulta el [registro de fases](README.md#registro-de-fases) para conocer el alcance actual.
+- Amplía los casos de auditoría de paneles y la comprobación de cargas parcialmente coincidentes.
 - Otras normas de América (ASCE 7, NSR-10…) como verificaciones nuevas.
 - Robot en inglés u otros idiomas: probar y corregir la sintaxis de selecciones.
 

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 
-from robot_structural_mcp import capacity, design, detailing  # noqa: E402
+from robot_structural_mcp import audit, capacity, design, detailing, seismic  # noqa: E402
 from robot_structural_mcp import results  # noqa: E402
 from robot_structural_mcp import robot_com as rc  # noqa: E402
 from robot_structural_mcp import writes  # noqa: E402
@@ -169,6 +169,21 @@ def test_detailing() -> None:
     assert joint["aj_mm2"] == 260000 and abs(joint["phi_vn_kn"] - 1326) < 1e-6
 
 
+def test_seismic():
+    for period, k in ((.3, 1), (.5, 1), (1.5, 1.5), (2.5, 2), (3, 2)):
+        actual, weights = seismic.distribution(period, [3, 6], [200, 100])
+        assert k == actual and abs(sum(weights) - 1) < 1e-10
+        assert abs(weights[1] / weights[0] - .5 * 2**k) < 1e-10
+
+
+def test_overlap():
+    a, b = (0, 0, 0), (4, 0, 0)
+    assert audit.overlap(a, b, b, a, .001)
+    assert audit.overlap(a, b, (2, 0, 0), (6, 0, 0), .001)
+    assert not audit.overlap(a, b, b, (6, 0, 0), .001)
+    assert not audit.overlap(a, b, (2, -1, 0), (2, 1, 0), .001)
+
+
 with tempfile.TemporaryDirectory() as directory:
     rc._INTERACTIVE_MARKER = os.path.join(directory, "test.marker")
     test_marker()
@@ -180,4 +195,6 @@ test_aci()
 test_nec_spectrum()
 test_capacity()
 test_detailing()
-print("offline_test: 9/9 correctas")
+test_seismic()
+test_overlap()
+print("offline_test: 11/11 correctas")

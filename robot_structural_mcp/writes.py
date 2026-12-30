@@ -375,6 +375,14 @@ def _case_table(s: Session) -> dict[int, tuple[str, str]]:
     return table
 
 
+def mass_cases(s: Session) -> set[int]:
+    om = s.om
+    records = om.IRobotSimpleCase(s.structure.Cases.Get(-1)).Records
+    key = int(om.IRobotMassActivationRecordValues.I_MARV_CASE_NUM)
+    return {int(rec.GetValue(key)) for rec in (records.Get(i) for i in range(1, records.Count + 1))
+            if enum_name(rec.Type) == "MASS_ACTIVATION"}
+
+
 def _combinations(s: Session, combinations: list[CombinationIn], dry_run: bool) -> dict[str, Any]:
     """Valida y crea combinaciones lineales (robot_create_combinations y robot_create_nec_combinations)."""
     om = s.om
@@ -890,20 +898,28 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
         discard_results: DiscardResults = False,
     ) -> dict[str, Any]:
         """Crea la base modal con densidad propia y amortiguamiento del 5 %. No convierte cargas en masas.
-        Revisa la masa reactiva del proyecto y verifica la participación en X/Y con robot_get_modal_results.
+        Con vínculos rígidos usa matriz de masas coherentes. Revisa la masa reactiva del proyecto y verifica la participación en X/Y con robot_get_modal_results.
         """
         def work(s: Session) -> dict[str, Any]:
+            links = s.structure.Nodes.RigidLinks.Count
+            consistent = s.om.IRobotModalAnalysisMassMatrixType.I_MAMMT_CONSISTENT
+
             def configure(raw: Any, write: bool) -> Any:
                 params = s.om.IRobotModalAnalysisParams(raw)
                 if write:
                     params.ModesCount = modes
                     params.Damping = 0.05
                     params.DisregardDensity = False
+                    if links:
+                        params.MassMatrix = consistent
+                elif links and params.MassMatrix != consistent:
+                    raise ToolError("Robot no conservó la matriz de masas coherentes.")
                 elif params.ModesCount != modes or params.DisregardDensity or not math.isclose(params.Damping, 0.05):
                     raise ToolError("Los parámetros modales guardados difieren del plan.")
                 return params if write else {}
 
-            return _dynamic_case(s, name, "DYNAMIC_MODAL", {"modes": modes, "damping": 0.05, "density": True},
+            return _dynamic_case(s, name, "DYNAMIC_MODAL", {"modes": modes, "damping": 0.05, "density": True,
+                                                         "mass_matrix": "CONSISTENT" if links else "default"},
                                  configure, dry_run, discard_results)
 
         return await on_robot(work)
@@ -1342,6 +1358,8 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
             plan: dict[str, Any] = {"kind": kind, "count": count, "numbers": canonical_selection(str(chosen.ToText())), "not_found": not_found}
             affects = True
             if kind == "nodes":
+                if any(server.RigidLinks.Find(n) > 0 for n in numbers):
+                    raise ToolError("La selección incluye nudos de un vínculo rígido. No se borró nada.")
                 used = server.GetConnectedBars(str(chosen.ToText()))
                 if used.Count:
                     bars = sorted({int(used.Get(i)) for i in range(1, used.Count + 1)})
@@ -1350,6 +1368,8 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
                 table = _case_table(s)
                 plan["cases"] = [{"number": n, "name": table[n][0], "type": table[n][1]} for n in numbers]
                 doomed = set(numbers)
+                if used_mass := doomed & mass_cases(s):
+                    raise ToolError(f"La fuente de masas usa los casos {sorted(used_mass)}. No se borró nada.")
                 if any(enum_name(server.Get(n).AnalizeType) == "DYNAMIC_MODAL" for n in doomed):
                     remaining = [n for n in table if n not in doomed and enum_name(server.Get(n).AnalizeType) == "DYNAMIC_SPECTRAL"]
                     if remaining:

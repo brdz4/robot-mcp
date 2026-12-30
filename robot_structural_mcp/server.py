@@ -17,7 +17,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
-from . import capacity, checks, detailing
+from . import audit, capacity, checks, detailing, seismic
 from . import design
 from . import results
 from . import robot_com as rc
@@ -35,7 +35,7 @@ _SCOPE = (
     "ni guardar. Llama primero a robot_health. "
     if rc.READ_ONLY
     else "Lee el modelo activo de Autodesk Robot Structural Analysis y sus resultados (robot_list_*, "
-    "robot_get_*) y puede modificarlo (robot_create_*, robot_define_*, robot_assign_*, robot_add_loads, robot_delete_*, "
+    "robot_get_*) y puede modificarlo (robot_create_*, robot_define_*, robot_assign_*, robot_add_loads, robot_delete_*, robot_scale_spectrum, "
     "robot_run_calculation, robot_save_project). Llama primero a robot_health. "
     "ESCRITURA: toda herramienta que modifica tiene dry_run=true por defecto; haz primero el ensayo, "
     "enseña el plan al usuario y aplica con dry_run=false solo si lo aprueba. Si el modelo tiene "
@@ -51,6 +51,7 @@ mcp = MCPServer(
         "desplazamientos en mm, giros en rad, masas en t. Selecciones: '1to10', '1 5 9', '1to20By2' "
         "(el servidor las traduce al idioma de Robot). Las listas están paginadas: usa offset/next_offset. "
         "Para máximos y envolventes usa robot_get_result_extremes en vez de recorrer elementos. "
+        "Usa robot_audit_model para revisar pórticos y robot_check_seismic_model para el resumen X/Y. "
         "Para verificar la NEC-SE-DS usa robot_check_* (derivas, P-Δ, cortante basal, irregularidades): "
         "R, factores de escala y cortante estático son datos del proyecto; si faltan, pregúntalos. "
         "Para cuantías de vigas y columnas (ACI 318-19) usa robot_check_rc_members con las combinaciones últimas; "
@@ -665,11 +666,13 @@ async def robot_list_loads(
 
 results.register(mcp)
 checks.register(mcp)
+audit.register(mcp, _LOAD_VALUES)
 design.register(mcp)
 capacity.register(mcp)
 detailing.register(mcp)
 if not rc.READ_ONLY:  # ROBOT_MCP_READ_ONLY=1: sin herramientas de escritura, cálculo ni guardado
     writes.register(mcp)
+    seismic.register(mcp)
 
 def main() -> None:
     mcp.run()

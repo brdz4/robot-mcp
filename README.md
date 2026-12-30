@@ -6,8 +6,13 @@ Servidor MCP para Autodesk Robot Structural Analysis. Conecta Codex, Claude Code
 clientes MCP con el modelo activo mediante COM (RobotOM). Permite consultar los resultados
 y modificar el modelo con ensayo previo.
 
-**Novedades de 0.3.0** · 55 herramientas, 33 de solo lectura
+**Versión del repositorio** · 62 herramientas, 35 de solo lectura
 
+Las fases 4 y 6 se ejecutan desde el código de este repositorio. La instalación desde
+PyPI depende de la última versión publicada.
+
+- Fase 4. Masas, diafragmas, sismo estático, torsión accidental, ajuste y revisión sísmica.
+- Fase 6. Auditoría de pórticos y equilibrio global.
 - Tensiones en barras y flecha diferida.
 - Casos modales, espectros NEC-15 o tabulados, espesores y modelos de cálculo de paneles.
 - Cortante por capacidad, columna fuerte–viga débil, confinamiento, anclajes y cortante interno del nudo.
@@ -17,7 +22,8 @@ y modificar el modelo con ensayo previo.
 > cambios y contrasta los resultados con el ingeniero responsable del proyecto.
 
 Probado con Robot 2026 (39.0.1) en español, Python 3.12, `mcp` 2.3.0 y `pythonnet` 3.2.1,
-contra un pórtico de prueba y la copia de un edificio real.
+contra un pórtico de prueba y la copia de un edificio real. Las fases 4 y 6 se probaron
+en un pórtico temporal con Robot 2026 (39.1.0.12063).
 
 *English:* MCP server for Autodesk Robot Structural Analysis (Windows, COM API). It lets Claude
 read the open model and its results, run Ecuadorian seismic code checks (NEC-SE-DS), size
@@ -95,6 +101,8 @@ Verificaciones NEC-SE-DS 2015 y ACI 318-19 (solo lectura, también en modo `ROBO
 
 | Herramienta | Qué verifica |
 |---|---|
+| `robot_audit_model` | Geometría, conectividad de barras, propiedades, cargas repetidas y equilibrio |
+| `robot_check_seismic_model` | Participación modal, cortantes por eje, derivas, P-Δ e irregularidades |
 | `robot_check_drifts` | Deriva inelástica ΔM = 0.75·R·ΔE por piso frente al límite (§6.3.9), con la tabla de pisos y con la peor línea de pórtico (la que gobierna sin diafragma rígido) |
 | `robot_check_p_delta` | Índice de estabilidad Qi = Pi·Δi/(Vi·hi) por piso (§6.3.8) |
 | `robot_check_base_shear` | Cortante dinámico ≥ 80 % u 85 % del estático, y factor de ajuste (§6.2.2) |
@@ -297,6 +305,11 @@ El ingeniero responsable debe revisar hipótesis y resultados antes de aprobar e
 | `robot_assign_section` | Asigna una sección a barras |
 | `robot_define_support` | Crea o redefine un tipo de apoyo rígido |
 | `robot_assign_support` | Asigna un apoyo a nudos |
+| `robot_define_mass_source` | Convierte cargas gravitatorias en masas XYZ |
+| `robot_define_diaphragm` | Vincula nudos de un nivel en UX, UY y RZ |
+| `robot_create_static_seismic` | Distribuye V = C·W por altura y peso reactivo |
+| `robot_create_accidental_torsion` | Crea dos casos completos con ±5 % de excentricidad |
+| `robot_scale_spectrum` | Crea una combinación de respuesta ajustada al cortante mínimo |
 | `robot_create_modal_case` | Crea una base modal con el número de modos solicitado, masa propia y amortiguamiento del 5 % |
 | `robot_create_spectral_case` | Crea un caso sísmico X o Y con espectro NEC-SE-DS 2015 o una tabla de periodo y aceleración |
 | `robot_create_load_case` | Crea un caso simple estático |
@@ -322,8 +335,73 @@ Reglas de toda escritura:
    `discard_results=true`. Las combinaciones no invalidan resultados; todo lo demás sí.
 3. Se valida antes de escribir y se relee lo escrito. Si algo no cuadra, la herramienta falla.
 4. No hay deshacer: guarda antes de cambios grandes. El borrado se niega a dejar el modelo
-   incoherente: no borra nudos que usan barras, casos que usa una combinación que se queda, ni
-   las cargas que Robot genera al repartir paneles.
+   incoherente. Protege nudos de barras y vínculos rígidos, casos usados por combinaciones o
+   fuentes de masa y cargas que Robot genera al repartir paneles.
+
+### Fase 4 · Preparación sísmica y revisión del modelo
+
+Usa los datos del proyecto según [NEC-SE-DS 2015, capítulo 6](https://www.cicp-ec.com/documentos/NEC_2015/NEC_SE_DS_Peligro_Sismico.pdf#page=63).
+El siguiente ejemplo es un pórtico sintético. Revisa cada ensayo antes de aplicar.
+
+1. Para un piso rígido de barras usa `robot_define_diaphragm` con
+   `{"name":"D1","primary":5,"secondary":"6to8"}`. Repite por nivel antes de crear el caso modal.
+   Vincula UX, UY y RZ. Evita superponerlo a vínculos o diafragmas de paneles.
+   Con vínculos, el caso modal nuevo usa matriz de masas coherentes. Si ya existe uno con
+   masas concentradas, revisa sus parámetros en Robot antes de añadir el vínculo.
+2. `robot_define_mass_source` añade conversiones de cargas en −Z a las masas XYZ.
+   Por ejemplo, `{"factors":[{"case":2,"factor":0.25}]}` permite ensayar una fracción
+   de la sobrecarga. Define los factores según el uso y §6.1.7. Separa el peso propio
+   por densidad de las cargas adicionales. Revisa la masa total después del cálculo.
+3. Para `robot_create_static_seismic` o `robot_create_accidental_torsion` usa estos datos
+   con nombres distintos. Los pesos incluyen la carga reactiva de cada nivel. Ordena los
+   pisos desde la base. Indica la coordenada transversal global del centro de masa
+   (Y para sismo X, X para sismo Y) y nudos de ambos bordes de la planta.
+
+```json
+{
+  "name": "Sx", "direction": "X", "period_s": 0.5, "coefficient": 0.12, "base_m": 0,
+  "floors": [
+    {"nodes":"5to8", "weight_kn":500, "center_m":2},
+    {"nodes":"9to12", "weight_kn":500, "center_m":2}
+  ]
+}
+```
+
+   Con V = C·W = 120 kN, la distribución proporcional a w·hᵏ da 40 y 80 kN
+   (§§6.3.2 y 6.3.5). Para un ancho de 4 m, las dos variantes desplazan la resultante
+   a 1,80 y 2,20 m (§6.3.7). Las fuerzas nodales de los bordes conservan fuerza y momento
+   en diafragmas rígidos. Cada variante incluye toda la fuerza lateral positiva. Evalúa
+   ambos sentidos en combinaciones. Evita sumar el caso centrado a las variantes.
+   Comprueba aparte la amplificación torsional y la excentricidad del análisis dinámico.
+4. Crea el modal y los dos espectros reducidos, calcula y llama a `robot_check_seismic_model`.
+   Ejemplo para casos 10 y 11, con D+L sin mayorar en el caso 7 y pisos definidos en Robot.
+
+```json
+{"x":{"case":10},"y":{"case":11},"static_x_kn":120,"static_y_kn":120,
+ "gravity_case":7,"r":8,"irregular":false,"limit":0.02}
+```
+
+   Revisa la masa participante, el cortante por eje, la deriva, P-Δ y los indicios
+   de irregularidad. Las derivas espectrales por línea son aproximadas.
+   `robot_scale_spectrum` con `{"name":"Ex ajustado","case":10,"direction":"X","static_shear_kn":120,"irregular":false}`
+   conserva el espectro original y crea una combinación con factor ≥ 1 para el mínimo
+   de 80 % o 85 % (§6.2.2). Usa el factor en las combinaciones de diseño o la respuesta
+   ajustada, nunca ambos. Para repetir la revisión del espectro original introduce el factor en `x.scale`.
+
+### Fase 6 · Auditoría del modelo
+
+Ejecuta `robot_audit_model` antes y después de calcular. Devuelve recuentos por código,
+hallazgos paginados y número de casos contrastados. La geometría usa por defecto 1 mm
+de tolerancia y admite hasta 5000 nudos y barras en total. La conectividad se limita
+a barras rectas y apoyos nodales. Revisa manualmente las conexiones por paneles y vínculos.
+Los giros locales, offsets, materiales distintos y reducciones de inercia son avisos
+para inspección. La etiqueta de sección por sí sola no demuestra la rigidez usada.
+
+Compara registros idénticos por caso y selección en fuerzas nodales, cargas uniformes,
+fuerzas puntuales en barra y peso propio. Omite los registros generados por Robot y
+lista tipos sin comparar. Con resultados vigentes revisa las seis componentes globales
+de cargas y reacciones en casos estáticos lineales. Señala residuos superiores al mayor
+entre 0,1 % y 1 N o 1 N·m. Un recuento de cero casos indica equilibrio sin verificar.
 
 ### Análisis espectral y paneles
 
@@ -354,9 +432,6 @@ una vez por eje, cambiando el nombre y la dirección.
 - La API de Robot 2026 puede devolver cero puntos al releer un espectro. Con
   `points_verified=before_save_only` se contrastó cada punto antes de guardar los parámetros
   y se releyeron nombre, dirección, ejes y amortiguamiento. Comprueba la curva en Robot.
-- Revisa la masa reactiva y la excentricidad accidental. Las herramientas no convierten
-  cargas en masas ni configuran la excentricidad. Después de calcular verifica la participación
-  modal y el cortante basal con `robot_get_modal_results` y `robot_check_base_shear`.
 - Para `robot_create_panel` pasa los nombres de las etiquetas nuevas como `thickness` y
   `calc_model`. Elige `load_transfer` entre `ANALYTICAL_FINITE_ELEMENTS`, `SIMPLIFIED_ONE_WAY`
   y `SIMPLIFIED_TWO_WAY`, y `diaphragm` entre `NONE`, `RIGID` y `FLEXIBLE`.
@@ -372,7 +447,7 @@ Las listas largas están paginadas (`limit`, `offset`).
 |---|---|
 | `ROBOT_INTEROP_DLL` | Ruta de `Interop.RobotOM.dll` si no está en la instalación estándar |
 | `ROBOT_MCP_AUTOSTART=1` | El servidor arranca Robot si no está abierto (por defecto no lo hace) |
-| `ROBOT_MCP_READ_ONLY=1` | No registra las herramientas de escritura, cálculo ni guardado (quedan 33) |
+| `ROBOT_MCP_READ_ONLY=1` | No registra las herramientas de escritura, cálculo ni guardado (quedan 35) |
 | `ROBOT_MCP_TIMEOUT` | Segundos de espera por llamada (120) |
 | `ROBOT_MCP_STARTUP_GRACE` | Segundos que debe llevar abierto Robot antes de conectar (40) |
 
@@ -416,6 +491,18 @@ misma cuenta hecha a partir de las herramientas de lectura. También prueba cort
 y jerarquía del nudo con cuatro combinaciones sísmicas y dos armados distintos. Comprueba
 confinamiento, anclajes y cortante interno en esquina, cubierta y nudo interior.
 
+```bash
+.venv\Scripts\python.exe tests\seismic_test.py
+```
+
+Con Robot cerrado, la prueba crea el pórtico temporal de dos niveles,
+contrasta masas, fuerzas y momentos, revisa el ajuste espectral e introduce defectos para
+verificar la auditoría. Cierra su propia instancia sin guardar. En Robot 2026 (39.1.0.12063)
+pasaron 46 comprobaciones. Se obtuvieron 31,42 t de masa, 120 kN de cortante estático,
+momentos de reacción de 216, 240 y 264 kN·m, y cortantes ajustados de 170 kN en X
+y 96 kN en Y para las dos referencias de prueba. La auditoría encontró diez avisos
+tras introducir los defectos y ninguno en el pórtico inicial.
+
 `tests\make_fixture.py` crea ese pórtico en el Robot abierto, pero **reemplaza el proyecto
 activo**: no lo ejecutes con un modelo real sin guardar.
 
@@ -427,7 +514,8 @@ activo**: no lo ejecutes con un modelo real sin guardar.
 Prueba sin Robot del marcador de modo no interactivo (incluida la escritura simultánea desde
 otro chat), del hilo COM ocupado tras un plazo vencido, de la validación estricta de casos, del
 filtro de cargas generadas, del generador de combinaciones NEC y de las fórmulas ACI contra
-cálculos a mano. Las regresiones cubren la cancelación en cola, el bloqueo de sesión,
+cálculos a mano. También contrasta el exponente de distribución vertical y los solapes
+de barras. Las regresiones cubren la cancelación en cola, el bloqueo de sesión,
 las selecciones y la reversión de cargas. GitHub Actions ejecuta ambas suites antes de publicar.
 
 ```bash
@@ -577,8 +665,13 @@ valían; si se quiere repetir, hay que generar preguntas nuevas sobre el estado 
   grande (crear barras recorre todas las existentes, ~4 ms por barra). La escritura solo se ha
   probado sobre el pórtico de prueba, nunca sobre un modelo real.
 
-## Fases implementadas
+## Registro de fases
 
 1. Tensiones y flecha diferida.
 2. Análisis modal y espectral, espesores y modelos de cálculo de panel.
 3. Cortante por capacidad, columna fuerte–viga débil, confinamiento, anclajes y cortante interno del nudo.
+4. **Implementada** · Preparación sísmica y revisión NEC. Código en [seismic.py](robot_structural_mcp/seismic.py) y [checks.py](robot_structural_mcp/checks.py).
+5. **Pendiente** · Diseño avanzado de hormigón armado.
+6. **Implementada** · [Auditoría de pórticos](robot_structural_mcp/audit.py). [Prueba con Robot de las fases 4 y 6](tests/seismic_test.py).
+7. **Pendiente** · Informes y memorias de cálculo.
+8. **Pendiente** · Integración con Revit.
