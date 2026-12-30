@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 
-from robot_structural_mcp import design  # noqa: E402
+from robot_structural_mcp import capacity, design, detailing  # noqa: E402
 from robot_structural_mcp import results  # noqa: E402
 from robot_structural_mcp import robot_com as rc  # noqa: E402
 from robot_structural_mcp import writes  # noqa: E402
@@ -105,6 +105,19 @@ def test_nec_combinations() -> None:
         pass
 
 
+def test_nec_spectrum() -> None:
+    # NEC-SE-DS §3.3.1, datos sintéticos. T0=0.1, Tc=0.55, meseta 1.8·0.4 g.
+    spec = writes.NecSpectrum(soil="D", z=0.4, fa=1, fd=1, fs=1, eta=1.8, short_branch=True, scale=1)
+    points = dict(writes.nec_spectrum(spec)["points_s_m_s2"])
+    assert len(points) == 81 and abs(points[0] - 3.92266) < 1e-8
+    assert abs(points[0.05] - 5.491724) < 1e-8
+    assert abs(points[0.55] - 7.060788) < 1e-8 and abs(points[1.1] - 3.530394) < 1e-8
+    spec.soil, spec.short_branch, spec.scale = "E", False, 0.125
+    points = dict(writes.nec_spectrum(spec)["points_s_m_s2"])
+    assert abs(points[0] - 7.060788 / 8) < 1e-8
+    assert abs(points[1.1] - 7.060788 / (8 * 2**1.5)) < 1e-8
+
+
 def test_aci() -> None:
     # viga 30x50, d = 44 cm, f'c 28, fy 420, Mu 150 kN·m: As = 9.64 cm² (cálculo a mano)
     assert abs(design.beam_steel(150e6, 300, 440, 28, 420) - 964) < 2
@@ -119,6 +132,43 @@ def test_aci() -> None:
     assert design.required_rho([(9e6, 0, 0)], 400, 400, 60, 3, 28, 420) is None
 
 
+def test_capacity() -> None:
+    # Viga, ACI 318-19 §18.6.5. Elegir c=100, a=85 mm para obtener el acero a tracción.
+    # Cc=23.8·300·85, Cs=800·(600·0.4−23.8), T=As·525. Brazo a la tracción 440−a/2 y 440−60.
+    steel = capacity.BeamSteel(top_cm2=(606900 + 172960) / 52500, bottom_cm2=8)
+    top, bottom = capacity.beam_moments(300, 500, 60, steel, 28, 525)
+    assert abs(top - (606900 * 397.5 + 172960 * 380)) < 20000 and bottom < top
+    # Columna 40x40, c=200, a=170. Capas 900/600/900 mm² con fs=420/0/−420 MPa.
+    pn = 23.8 * 400 * 170 - 23.8 * 900
+    mn = 23.8 * 400 * 170 * 115 + 900 * (420 - 23.8 + 420) * 140
+    curve = design.column_curve(400, 400, 60, 0.015, 3, 28, 420, nominal=True)
+    assert abs(design.moment_capacity(curve, pn) - mn) < 0.002 * mn
+    peak, p = capacity.max_probable(curve, [0, 3e6])
+    assert 0 < p < 3e6 and peak >= mn * 0.998
+    assert not capacity._shear(600000, 40000, 300, 440, 28, 420, 0.75)["within_section_limit"]
+
+
+def test_detailing() -> None:
+    # Pu > 0.30 Ag f'c. kf=1, kn=8/6. Comprobar la tercera expresión de la tabla 18.7.5.4.
+    hoops = detailing.ColumnHoops(db_min_mm=20, db_max_mm=20, tie_mm=12, spacing_mm=80, outside_mm=120,
+        first_mm=40, length_mm=500, lateral_support=True, cover_mm=40, legs_y=4, legs_z=3, hx_mm=210,
+        perimeter_bars=8, supported_bars=8, fyt_mpa=420)
+    result = detailing.confinement(400, 500, 2800, 28, 2.5e6, hoops)
+    expected = 0.2 * (8 / 6) * 2.5e6 / (420 * 320 * 420)
+    assert abs(result["ash_ratios"]["c"] - expected) < 1e-10
+    assert abs(result["y"]["required_mm2"] - expected * 80 * 420) < 1e-5
+    assert result["hx_max_mm"] == 200 and not result["checks"]["hx"]
+    # ACI §18.8.2.3, controla la mitad del canto de la viga aun con barras pequeñas.
+    assert not detailing.anchorage(400, 850, 12, 28, None)["passes"]
+    hook = detailing.Hook90(projection_mm=360, outside_radius_mm=64, tail_mm=192, far_core_mm=360, bent_in_core=True)
+    lengths = detailing.anchorage(400, 500, 16, 28, hook)
+    assert abs(lengths["ldh_mm"] - 235.18) < 0.02 and abs(lengths["ldc_mm"] - 304.79) < 0.02
+    assert not lengths["passes"]
+    # §15.4.2.4, ancho efectivo min(800, 250+400) y tabla 18.8.4.3.
+    joint = detailing.joint_strength(400, 800, 250, 25, True, True, False)
+    assert joint["aj_mm2"] == 260000 and abs(joint["phi_vn_kn"] - 1326) < 1e-6
+
+
 with tempfile.TemporaryDirectory() as directory:
     rc._INTERACTIVE_MARKER = os.path.join(directory, "test.marker")
     test_marker()
@@ -127,4 +177,7 @@ test_strict_cases()
 test_generated_records()
 test_nec_combinations()
 test_aci()
-print("offline_test: 6/6 correctas")
+test_nec_spectrum()
+test_capacity()
+test_detailing()
+print("offline_test: 9/9 correctas")

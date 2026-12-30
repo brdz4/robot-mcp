@@ -5,8 +5,7 @@ Robot da los esfuerzos de las combinaciones; aquí se dimensiona a mano, como en
   Columnas  flexocompresión por compatibilidad de deformaciones, φ según §21.2.2, biaxial por el
             contorno lineal Mx/φMnx + My/φMny ≤ 1 (conservador), ρ entre 1 % y 6 % (§18.7.4.1)
   Cortante  Vc = (0.17·√f'c + Nu/(6·Ag))·b·d (§22.5.5.1), φ = 0.75, Vs ≤ 0.66·√f'c·b·d
-Unidades internas: N, mm, MPa. No hace diseño por capacidad (cortante por momentos probables,
-columna fuerte-viga débil) ni esbeltez: son pasos del ingeniero sobre estos resultados.
+Unidades internas: N, mm, MPa. El diseño por capacidad con acero colocado está en capacity.py. No evalúa esbeltez.
 """
 
 from __future__ import annotations
@@ -51,7 +50,7 @@ def shear_steel(vu: float, nu: float, b: float, h: float, d: float, fc: float, f
     return {"vc": vc, "av_s": vs / (fyt * d), "av_s_min": minimum, "ok": vs <= 0.66 * math.sqrt(fc) * b * d}
 
 
-def column_curve(width: float, depth: float, cover: float, rho: float, per_face: int, fc: float, fy: float) -> list[tuple[float, float]]:
+def column_curve(width: float, depth: float, cover: float, rho: float, per_face: int, fc: float, fy: float, *, nominal: bool = False) -> list[tuple[float, float]]:
     """Diagrama de interacción uniaxial [(φMn, φPn)] (N·mm, N) de tracción pura a compresión máxima.
 
     Barras repartidas en el perímetro: per_face barras en cada cara (4·(per_face−1) en total).
@@ -60,13 +59,21 @@ def column_curve(width: float, depth: float, cover: float, rho: float, per_face:
     ast = rho * width * depth
     bar = ast / total_bars
     layers = [(cover + k * (depth - 2 * cover) / (per_face - 1), bar * (per_face if k in (0, per_face - 1) else 2)) for k in range(per_face)]
+    return _interaction(width, depth, layers, fc, fy, nominal=nominal)
+
+
+def _interaction(width: float, depth: float, layers: list[tuple[float, float]], fc: float, fy: float,
+                 *, nominal: bool) -> list[tuple[float, float]]:
+    """Capas (distancia a la cara comprimida, área). Para capacidad se usa φ=1 y la curva sin truncar."""
+    ast = sum(area for _, area in layers)
     b1, eps_y = beta1(fc), fy / ES
     p0 = 0.85 * fc * (width * depth - ast) + fy * ast
-    cap = 0.65 * 0.80 * p0  # §22.4.2.1, columnas con estribos
-    dt = depth - cover
-    points = [(0.0, -0.9 * fy * ast)]
-    for k in range(1, 121):
-        c = depth * (k / 40) ** 1.5  # más puntos cerca de la flexión pura
+    cap = p0 if nominal else 0.65 * 0.80 * p0  # §22.4.2.1, columnas con estribos
+    dt = layers[-1][0]
+    points = [(0.0, -(1 if nominal else 0.9) * fy * ast)]
+    steps = 240 if nominal else 40
+    for k in range(1, 3 * steps + 1):
+        c = depth * (k / steps) ** 1.5  # más puntos cerca de la flexión pura
         a = min(b1 * c, depth)
         pn = 0.85 * fc * a * width
         mn = pn * (depth / 2 - a / 2)
@@ -76,14 +83,14 @@ def column_curve(width: float, depth: float, cover: float, rho: float, per_face:
             pn += force
             mn += force * (depth / 2 - y)
         eps_t = EPS_CU * (dt - c) / c
-        phi = 0.65 + 0.25 * min(1.0, max(0.0, (eps_t - eps_y) / 0.003))
+        phi = 1.0 if nominal else 0.65 + 0.25 * min(1.0, max(0.0, (eps_t - eps_y) / 0.003))
         points.append((max(0.0, phi * mn), min(phi * pn, cap)))
     points.append((0.0, cap))
     return points
 
 
 def moment_capacity(curve: list[tuple[float, float]], pu: float) -> float | None:
-    """φMn (N·mm) del diagrama para la carga axial pu (N); None si pu está fuera del diagrama."""
+    """Momento (N·mm) del diagrama para la carga axial pu (N); None si pu está fuera del diagrama."""
     best = None
     for (m1, p1), (m2, p2) in zip(curve, curve[1:]):
         if min(p1, p2) <= pu <= max(p1, p2):
@@ -150,9 +157,10 @@ def register(mcp: MCPServer) -> None:
         b_cm, h_cm, governs:{case, x, pu_kn, muy_knm, muz_knm}, rho_required, as_required_cm2,
         shear_y, shear_z, ok, problems}. As_top/bottom: la mayor entre la requerida y la mínima.
         av_s en cm²/m (área de todas las ramas por metro). Momentos en los nudos (no a la cara del
-        apoyo: conservador). Secciones no rectangulares o no de hormigón (p. ej. dobles T
-        prefabricadas) se omiten en 'skipped'. Una barra sin tipo estructural se clasifica por su
-        geometría (kind_from_geometry: vertical = columna). No incluye diseño por capacidad ni esbeltez.
+        apoyo: conservador). Secciones no rectangulares o no de hormigón se omiten en 'skipped'.
+        Una barra sin tipo estructural se clasifica por su geometría (kind_from_geometry: vertical
+        = columna). Para capacidad usa robot_check_capacity_shear y robot_check_strong_column_weak_beam
+        con el armado colocado. No verifica esbeltez.
         """
         fyt = fyt_mpa or fy_mpa
         cover = cover_cm * 10

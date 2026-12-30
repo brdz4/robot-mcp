@@ -426,6 +426,110 @@ def _combinations(s: Session, combinations: list[CombinationIn], dry_run: bool) 
     return _execute(s, dry_run=dry_run, discard_results=False, plan={"to_create": to_create}, apply=apply, affects_results=False)
 
 
+LabelName = Annotated[str, Field(min_length=1, max_length=60, pattern=r"^\S(?:[^\r\n]*\S)?$")]
+
+
+Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class NecSpectrum(_Strict):
+    """NEC-SE-DS 2015 §3.3.1, 5 % de amortiguamiento. Coeficientes del estudio de sitio."""
+    soil: Literal["A", "B", "C", "D", "E"]
+    z: Positive
+    fa: Positive
+    fd: Positive
+    fs: Positive
+    eta: Literal[1.8, 2.48, 2.6]
+    short_branch: bool = Field(description="Rama ascendente para modos superiores. Desactivar si T fundamental < T0.")
+    scale: Positive = Field(description="1 para elástico o I/(R·ΦP·ΦE) para reducido. No duplicar en combinaciones.")
+    max_period_s: float = Field(default=4, ge=1, le=20)
+
+
+def nec_spectrum(spec: NecSpectrum) -> dict[str, Any]:
+    ratio = spec.fs * spec.fd / spec.fa
+    t0, tc = 0.10 * ratio, 0.55 * ratio
+    if not 0 < t0 < tc <= spec.max_period_s:
+        raise ToolError("Revisa Fa, Fd, Fs y el periodo máximo. Debe cubrir Tc.")
+    exponent = 1.5 if spec.soil == "E" else 1.0
+    periods = {i / 20 for i in range(math.ceil(20 * spec.max_period_s))}
+    periods.update((round(t0, 12), round(tc, 12), spec.max_period_s))
+    points = []
+    for t in sorted(periods):
+        sa = spec.eta
+        if spec.short_branch and t < t0:
+            sa = 1 + (spec.eta - 1) * t / t0
+        elif t > tc:
+            sa *= (tc / t) ** exponent
+        acceleration = sa * spec.z * spec.fa * spec.scale * 9.80665
+        if not math.isfinite(acceleration) or acceleration <= 0:
+            raise ToolError("Aceleración espectral fuera de rango.")
+        points.append((t, acceleration))
+    return {"t0_s": t0, "tc_s": tc, "r": exponent, "points_s_m_s2": points}
+
+
+def _dynamic_case(s: Session, name: str, analysis: str, settings: dict[str, Any], configure: Callable,
+                  dry_run: bool, discard_results: bool) -> dict[str, Any]:
+    om, server = s.om, s.structure.Cases
+    cases = _case_table(s)
+    if any(existing.strip().casefold() == name.casefold() for existing, _ in cases.values()):
+        raise ToolError(f"Ya existe el caso '{name}'.")
+    modal = [n for n in cases if enum_name(server.Get(n).AnalizeType) == "DYNAMIC_MODAL"]
+    if analysis == "DYNAMIC_MODAL" and modal:
+        raise ToolError(f"Ya existe un caso modal {modal}. No se creará otra base modal.")
+    if analysis == "DYNAMIC_SPECTRAL" and len(modal) != 1:
+        raise ToolError("Se necesita un único caso modal previo. Consulta robot_list_load_cases.")
+    number = max(cases, default=0) + 1
+    if server.Exist(number):
+        raise ToolError(f"El número de caso {number} está ocupado.")
+    plan = {"case": {"number": number, "name": name, "analysis": analysis, **settings}}
+    if modal:
+        plan["case"]["modal_case"] = modal[0]
+
+    def apply() -> dict[str, Any]:
+        case = server.CreateSimple(number, name, om.IRobotCaseNature.I_CN_SEISMIC,
+                                   getattr(om.IRobotCaseAnalizeType, "I_CAT_" + analysis))
+        try:
+            params = configure(case.GetAnalysisParams(), True)
+            if not case.SetAnalysisParams(params):
+                raise ToolError("Robot rechazó los parámetros dinámicos.")
+            saved = om.IRobotSimpleCase(server.Get(number))
+            if str(saved.Name) != name or enum_name(saved.AnalizeType) != analysis:
+                raise ToolError("Robot no conservó el nombre o tipo del caso.")
+            verification = configure(saved.GetAnalysisParams(), False)
+        except Exception as exc:
+            try:
+                server.Delete(number)
+                if server.Exist(number):
+                    raise ToolError("El caso sigue en el modelo.")
+            except Exception as rollback:
+                raise ToolError(f"Revisa el caso {number}. Falló la creación ({exc}) y la reversión ({rollback}).") from exc
+            raise ToolError(f"Se retiró el caso nuevo {number}: {exc}") from exc
+        return {"parameters_verified": True, **verification}
+
+    return _execute(s, dry_run=dry_run, discard_results=discard_results, plan=plan, apply=apply)
+
+
+def _new_panel_label(s: Session, kind: Any, plan: dict[str, Any], configure: Callable,
+                     dry_run: bool, discard_results: bool) -> dict[str, Any]:
+    labels, name = s.structure.Labels, plan["name"]
+    if labels.Exist(kind, name):
+        raise ToolError(f"Ya existe la etiqueta '{name}'. Usa otro nombre.")
+
+    def apply() -> dict[str, Any]:
+        label = labels.Create(kind, name)
+        configure(label.Data, True)
+        labels.Store(label)
+        if not labels.Exist(kind, name):
+            raise ToolError(f"Robot no guardó '{name}'.")
+        saved = labels.Get(kind, name)
+        after = {"name": str(saved.Name), **configure(saved.Data, False)}
+        if after != plan:
+            raise ToolError(f"Robot guardó otros valores. Revisa la etiqueta creada: {after}")
+        return {"label_after": after}
+
+    return _execute(s, dry_run=dry_run, discard_results=discard_results, plan={"label": plan}, apply=apply)
+
+
 def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramienta
     # ---------- geometría ----------
 
@@ -778,6 +882,97 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
 
     # ---------- cargas ----------
 
+    @mcp.tool(name="robot_create_modal_case", title="Crear caso modal", annotations=WRITE)
+    async def robot_create_modal_case(
+        name: LabelName,
+        modes: Annotated[int, Field(ge=1, le=200)],
+        dry_run: DryRun = True,
+        discard_results: DiscardResults = False,
+    ) -> dict[str, Any]:
+        """Crea la base modal con densidad propia y amortiguamiento del 5 %. No convierte cargas en masas.
+        Revisa la masa reactiva del proyecto y verifica la participación en X/Y con robot_get_modal_results.
+        """
+        def work(s: Session) -> dict[str, Any]:
+            def configure(raw: Any, write: bool) -> Any:
+                params = s.om.IRobotModalAnalysisParams(raw)
+                if write:
+                    params.ModesCount = modes
+                    params.Damping = 0.05
+                    params.DisregardDensity = False
+                elif params.ModesCount != modes or params.DisregardDensity or not math.isclose(params.Damping, 0.05):
+                    raise ToolError("Los parámetros modales guardados difieren del plan.")
+                return params if write else {}
+
+            return _dynamic_case(s, name, "DYNAMIC_MODAL", {"modes": modes, "damping": 0.05, "density": True},
+                                 configure, dry_run, discard_results)
+
+        return await on_robot(work)
+
+    @mcp.tool(name="robot_create_spectral_case", title="Crear caso sísmico espectral", annotations=WRITE)
+    async def robot_create_spectral_case(
+        name: LabelName,
+        direction: Literal["X", "Y"],
+        nec: NecSpectrum | None = None,
+        points_s_m_s2: Annotated[list[tuple[float, float]] | None, Field(min_length=2, max_length=500)] = None,
+        dry_run: DryRun = True,
+        discard_results: DiscardResults = False,
+    ) -> dict[str, Any]:
+        """Crea un caso espectral horizontal con base modal previa y 5 % de amortiguamiento.
+        Pasa nec (NEC-SE-DS 2015 §3.3.1, suelos A–E) o pares [periodo s, aceleración m/s²] desde T=0.
+        Para suelo F usa un espectro de estudio de sitio. Repite para el otro eje. No aplica
+        excentricidad accidental ni ajuste por cortante basal. No dupliques la escala en combinaciones.
+        """
+        if (nec is None) == (points_s_m_s2 is None):
+            raise ToolError("Indica solo una fuente: nec o points_s_m_s2.")
+        spectrum = nec_spectrum(nec) if nec else {"points_s_m_s2": points_s_m_s2}
+        points = spectrum["points_s_m_s2"]
+        valid = all(math.isfinite(t) and math.isfinite(a) and a >= 0 for t, a in points)
+        increasing = all(t2 > t1 for (t1, _), (t2, _) in zip(points, points[1:]))
+        if points[0][0] != 0 or not valid or not increasing or not any(a for _, a in points):
+            raise ToolError("Usa periodos crecientes desde cero y aceleraciones finitas no negativas, no todas nulas.")
+
+        def work(s: Session) -> dict[str, Any]:
+            om = s.om
+            vector = (float(direction == "X"), float(direction == "Y"), 0.0)
+
+            def configure(raw: Any, write: bool) -> Any:
+                params = om.IRobotSpectralAnalysisParams(raw)
+                sp, excitation = params.Spectrum, params.ExcitationDir
+                if write:
+                    sp.Name = name
+                    sp.Damping = 0.05
+                    sp.AbscissaXAxis = om.IRobotSpectralAnalysisAbscissaXAxisType.I_SAAXAT_PERIOD
+                    sp.OrdinateYAxis = om.IRobotSpectralAnalysisOrdinateYAxisType.I_SAOYAT_ACCELERATION
+                    values = sp.Points
+                    values.Clear()
+                    for t, a in points:
+                        values.Add(t, a)
+                    excitation.UseNormalized = False
+                    excitation.X, excitation.Y, excitation.Z = vector
+                    excitation.CombType = om.IRobotModeCombinationType.I_MCT_CQC
+                if (excitation.UseNormalized or str(sp.Name) != name or not math.isclose(sp.Damping, 0.05)
+                        or enum_name(sp.AbscissaXAxis) != "PERIOD" or enum_name(sp.OrdinateYAxis) != "ACCELERATION"
+                        or (excitation.X, excitation.Y, excitation.Z) != vector or enum_name(excitation.CombType) != "CQC"):
+                    raise ToolError("Robot no conservó los parámetros espectrales o la dirección.")
+                values = sp.Points
+                # Robot 2026 devuelve la colección vacía al reabrir incluso espectros calculados.
+                if write or values.Count:
+                    if values.Count != len(points) or any(
+                        not all(math.isclose(x, y, abs_tol=1e-10) for x, y in zip(values.Get(i, 0., 0.), pair, strict=True))
+                        for i, pair in enumerate(points, 1)
+                    ):
+                        raise ToolError("Los puntos de Robot difieren del espectro solicitado.")
+                if write:
+                    return params
+                return {"points_verified": "after_save" if values.Count else "before_save_only"}
+
+            settings = {"direction": direction, "damping": 0.05, "combination": "CQC", **spectrum}
+            if nec:
+                settings["nec"] = nec.model_dump()
+            return _dynamic_case(s, name, "DYNAMIC_SPECTRAL", settings, configure, dry_run, discard_results)
+
+        return await on_robot(work)
+
     @mcp.tool(name="robot_create_load_case", title="Crear caso de carga", annotations=WRITE)
     async def robot_create_load_case(
         name: Annotated[str, Field(min_length=1, max_length=60, description="Nombre del caso, p. ej. 'Carga Muerta'.")],
@@ -789,8 +984,8 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
         """Crea un caso de carga simple de análisis estático lineal, vacío.
 
         Devuelve {dry_run, applied, results_status_before, invalidates_results, case:{number, name,
-        nature}, next_step? | results_status_after}. Añádele cargas con robot_add_loads. No crea
-        casos modales ni espectrales (se definen en Robot).
+        nature}, next_step? | results_status_after}. Añádele cargas con robot_add_loads. Para dinámica usa
+        robot_create_modal_case y robot_create_spectral_case.
         """
 
         def work(s: Session) -> dict[str, Any]:
@@ -976,6 +1171,67 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
 
     # ---------- paneles ----------
 
+    @mcp.tool(name="robot_define_panel_thickness", title="Definir espesor de panel", annotations=WRITE)
+    async def robot_define_panel_thickness(
+        name: LabelName,
+        material: LabelName,
+        thickness_cm: Annotated[float, Field(gt=0, allow_inf_nan=False, description="Espesor constante en cm.")],
+        dry_run: DryRun = True,
+        discard_results: DiscardResults = False,
+    ) -> dict[str, Any]:
+        """Crea un espesor homogéneo con material existente para robot_create_panel. No reasigna paneles."""
+        def work(s: Session) -> dict[str, Any]:
+            om, labels, lt = s.om, s.structure.Labels, s.om.IRobotLabelType
+            if not (labels.Exist(lt.I_LT_MATERIAL, material) or labels.IsAvailable(lt.I_LT_MATERIAL, material)):
+                raise ToolError(f"No existe el material '{material}'. Consulta robot_list_materials.")
+            if num(thickness_cm) <= 0:
+                raise ToolError("Espesor inferior a la precisión admitida.")
+
+            def configure(raw: Any, write: bool) -> dict[str, Any]:
+                data = om.IRobotThicknessData(raw)
+                if write:
+                    data.ThicknessType = om.IRobotThicknessType.I_TT_HOMOGENEOUS
+                    data.MaterialName = material
+                if enum_name(data.ThicknessType) != "HOMOGENEOUS":
+                    raise ToolError("Robot no conservó el tipo homogéneo.")
+                h = om.IRobotThicknessHomoData(data.Data)
+                if write:
+                    h.Type = om.IRobotThicknessHomoType.I_THT_CONSTANT
+                    h.ThickConst = thickness_cm / 100
+                return {"material": str(data.MaterialName), "thickness_cm": num(h.ThickConst * 100), "type": enum_name(h.Type)}
+
+            plan = {"name": name, "material": material, "thickness_cm": num(thickness_cm), "type": "CONSTANT"}
+            return _new_panel_label(s, lt.I_LT_PANEL_THICKNESS, plan, configure, dry_run, discard_results)
+
+        return await on_robot(work)
+
+    @mcp.tool(name="robot_define_panel_calc_model", title="Definir modelo de cálculo de panel", annotations=WRITE)
+    async def robot_define_panel_calc_model(
+        name: LabelName,
+        load_transfer: Literal["ANALYTICAL_FINITE_ELEMENTS", "SIMPLIFIED_ONE_WAY", "SIMPLIFIED_TWO_WAY"],
+        diaphragm: Literal["NONE", "RIGID", "FLEXIBLE"] = "NONE",
+        dry_run: DryRun = True,
+        discard_results: DiscardResults = False,
+    ) -> dict[str, Any]:
+        """Crea una lámina con elementos finitos o un panel de solo reparto simplificado, sin reasignar paneles."""
+        def work(s: Session) -> dict[str, Any]:
+            om = s.om
+            element = "SHELL" if load_transfer == "ANALYTICAL_FINITE_ELEMENTS" else "NONE"
+
+            def configure(raw: Any, write: bool) -> dict[str, Any]:
+                data = om.IRobotPanelCalcModelData(raw)
+                if write:
+                    data.FinElemType = getattr(om.IRobotPanelCalcModelFinElemType, "I_PCMFET_" + element)
+                    data.LoadTransfer = getattr(om.IRobotPanelCalcModelLoadTransfer, "I_PCMLT_" + load_transfer)
+                    data.Diaphragm = getattr(om.IRobotPanelCalcModelDiaphragm, "I_PCMD_" + diaphragm)
+                return {"element": enum_name(data.FinElemType), "load_transfer": enum_name(data.LoadTransfer),
+                        "diaphragm": enum_name(data.Diaphragm)}
+
+            plan = {"name": name, "element": element, "load_transfer": load_transfer, "diaphragm": diaphragm}
+            return _new_panel_label(s, om.IRobotLabelType.I_LT_PANEL_CALC_MODEL, plan, configure, dry_run, discard_results)
+
+        return await on_robot(work)
+
     @mcp.tool(name="robot_create_panel", title="Crear panel (losa o muro)", annotations=WRITE)
     async def robot_create_panel(
         points: Annotated[list[PointIn], Field(min_length=3, max_length=50, description="Vértices del contorno en orden, en m, sin repetir el primero.")],
@@ -1002,9 +1258,9 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
             lt = om.IRobotLabelType
             labels, server = s.structure.Labels, s.structure.Objects
             if not labels.Exist(lt.I_LT_PANEL_THICKNESS, thickness):
-                raise ToolError(f"No existe el espesor '{thickness}'. Consulta robot_list_thicknesses o defínelo en Robot.")
+                raise ToolError(f"No existe el espesor '{thickness}'. Consulta robot_list_thicknesses o usa robot_define_panel_thickness.")
             if calc_model and not labels.Exist(lt.I_LT_PANEL_CALC_MODEL, calc_model):
-                raise ToolError(f"No existe el modelo de cálculo '{calc_model}'. Los usados aparecen en robot_list_panels; defínelo en Robot.")
+                raise ToolError(f"No existe el modelo de cálculo '{calc_model}'. Los usados aparecen en robot_list_panels; usa robot_define_panel_calc_model.")
             if number is not None and server.Exist(number):
                 raise ToolError(f"Ya existe un objeto con el número {number}. Usa otro u omítelo.")
             vertices = [(p.x, p.y, p.z) for p in points]
@@ -1094,6 +1350,10 @@ def register(mcp: MCPServer) -> None:  # noqa: C901 - un registro por herramient
                 table = _case_table(s)
                 plan["cases"] = [{"number": n, "name": table[n][0], "type": table[n][1]} for n in numbers]
                 doomed = set(numbers)
+                if any(enum_name(server.Get(n).AnalizeType) == "DYNAMIC_MODAL" for n in doomed):
+                    remaining = [n for n in table if n not in doomed and enum_name(server.Get(n).AnalizeType) == "DYNAMIC_SPECTRAL"]
+                    if remaining:
+                        raise ToolError(f"Los casos espectrales {remaining} necesitan la base modal. No se borró nada.")
                 for n, (name, case_type) in table.items():
                     if case_type != "COMBINATION" or n in doomed:
                         continue

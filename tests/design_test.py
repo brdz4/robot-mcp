@@ -87,6 +87,46 @@ async def main() -> int:  # noqa: C901
         check(total > 0 and abs(total - parts) < 0.02 * total, f"flecha D+L = D + L ({total} ≈ {parts:.3f} mm)")
         check(0.3 < rows.get(service, {}).get("x_uz", 0) < 0.7 and rows[service]["passes"] is True, "máximo hacia el centro del vano y cumple L/240")
 
+        long_term = "robot_check_long_term_deflection"
+        args = {"selection": "9", "sustained_case": 1, "rho_prime": 0.005, "duration_months": 60, "limit_ratio": 240}
+        ok, out = await call(client, long_term, args)
+        print("   ", out)
+        row = out["items"][0] if ok else {}
+        dead = rows.get(1, {}).get("uz_mm", 0)
+        check(ok and dead > 0 and abs(row["additional_mm"] - 1.6 * dead) < 0.001
+              and abs(row["total_sustained_mm"] - 2.6 * dead) < 0.002, "5 años, ρ'=0.005, λ=2/1.25=1.6")
+        check(ok and abs(row["limit_mm"] - 5000/240) < 0.001 and row["passes"], "límite del total sostenido L/240")
+        ok, out = await call(client, long_term, {**args, "sustained_case": service, "duration_months": 3,
+                                                "rho_prime": 0, "limit_ratio": 1000000})
+        print("   ", out)
+        check(ok and not out["items"][0]["passes"] and abs(out["items"][0]["total_sustained_mm"] - 2*total) < 0.002,
+              "SLS totalmente sostenida, 3 meses sin acero a compresión, límite excedido")
+        ok, out = await call(client, long_term, {**args, "sustained_case": numbers["T1 1.4D"]})
+        check(not ok and "SLS" in str(out), "rechaza combinación última")
+
+        ok, out = await call(client, long_term, {**args, "selection": "1"})
+        check(not ok and "horizontal" in str(out), "rechaza columna vertical")
+
+        print("== tensiones")
+        args = {"selection": "1 9", "cases": "1", "points": 3}
+        ok, out = await call(client, "robot_get_bar_stresses", args)
+        ok_f, forces = await call(client, "robot_get_bar_forces", args)
+        if ok and ok_f:
+            for item, ref, area in zip(out["items"], forces["items"], (0.16, 0.15), strict=True):
+                stress = item["by_case"][0]["stations"]
+                force = ref["by_case"][0]["stations"]
+                check([v["x"] for v in stress] == [0, 0.5, 1] and all(
+                    abs(t["fxsx_mpa"] - f["fx_kn"] / area / 1000) < 0.00001
+                    for t, f in zip(stress, force, strict=True)), f"barra {item['bar']} tensión axial N/A en MPa")
+                # W = bh²/6 con la reducción de inercia de make_fixture.
+                w = 0.4**3 / 6 * 0.8 if item["bar"] == 1 else 0.3 * 0.5**2 / 6 * 0.5
+                check(all(abs(t["smaxmy_mpa"] - abs(f["my_knm"]) / w / 1000) < 0.0001
+                          and abs(t["shearz_mpa"] - 1.5 * f["fz_kn"] / area / 1000) < 0.00001
+                          and abs(t["smax_mpa"] - t["fxsx_mpa"] - t["smaxmy_mpa"] - t["smaxmz_mpa"]) < 0.000003
+                          for t, f in zip(stress, force, strict=True)), f"barra {item['bar']} flexión, cortante y tensión máxima")
+        else:
+            check(False, "lectura de tensiones y esfuerzos")
+
         print("== esfuerzos en paneles")
         ok, out = await call(client, "robot_get_panel_forces", {"cases": "1", "selection": "100", "components": ["MXX", "MYY", "QXX"]})
         print("   ", str(out)[:400])

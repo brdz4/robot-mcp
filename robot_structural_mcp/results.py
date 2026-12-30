@@ -118,6 +118,54 @@ def _supported_nodes(s: Session, selection: str | None) -> Any:
     return supported
 
 
+def _stress_dict(data: Any) -> dict[str, float]:
+    fields = ("Smax", "Smin", "SmaxMY", "SminMY", "SmaxMZ", "SminMZ", "FXSX", "ShearY", "ShearZ", "Torsion")
+    return {f"{key.lower()}_mpa": num(getattr(data, key) / 1e6) for key in fields}
+
+
+def _bar_stations(
+    s: Session, cases: str, selection: str | None, section: str | None, storey: str | None,
+    structural_type: str | None, points: int, limit: int, offset: int, *, stresses: bool,
+) -> dict[str, Any]:
+    res, status = _results(s)
+    case_list = _cases(s, cases)
+    col = s.structure.Bars.GetMany(bar_selection(s, selection, section, storey, structural_type))
+    total = col.Count
+    indexes = window(total, offset, limit)
+    _check_budget(len(indexes), len(case_list) * points, "barras")
+    server = res.Bars.Stresses if stresses else res.Bars.Forces
+    convert = _stress_dict if stresses else _force_dict
+    stations = [k / (points - 1) for k in range(points)]
+    items = []
+    for i in indexes:
+        bar = s.om.IRobotBar(col.Get(i)).Number
+        by_case = []
+        for c in case_list:
+            values = [{"x": num(x, 3), **convert(server.Value(bar, c["number"], x))} for x in stations]
+            by_case.append({"case": c["number"], "stations": values})
+        items.append({"bar": bar, "by_case": by_case})
+    return {"results_status": status, "cases": case_list, **page(total, offset, limit, items)}
+
+
+_XI = {3: 1.0, 6: 1.2, 12: 1.4, 60: 2.0}
+
+
+def _sustained_case(s: Session, number: int) -> dict[str, Any]:
+    case = _cases(s, str(number), strict=True)[0]
+    if case["analysis"] == "STATIC_LINEAR":
+        return case
+    server = s.structure.Cases
+    if case["analysis"] == "COMB":
+        combo = s.om.IRobotCaseCombination(server.Get(number))
+        factors = combo.CaseFactors
+        if enum_name(combo.CombinationType) == "SLS" and not combo.Quadratic and factors.Count and all(
+            enum_name(server.Get(factors.Get(i).CaseNumber).AnalizeType) == "STATIC_LINEAR"
+            for i in range(1, factors.Count + 1)
+        ):
+            return case
+    raise ToolError("Usa un caso estático lineal o una combinación SLS lineal de casos estáticos sostenidos.")
+
+
 def register(mcp: MCPServer) -> None:
     @mcp.tool(name="robot_get_reactions", title="Reacciones en apoyos", annotations=READ_ONLY)
     async def robot_get_reactions(
@@ -227,26 +275,32 @@ def register(mcp: MCPServer) -> None:
         máximos de muchas barras usa robot_get_result_extremes.
         """
 
-        def work(s: Session) -> dict[str, Any]:
-            res, status = _results(s)
-            case_list = _cases(s, cases)
-            col = s.structure.Bars.GetMany(bar_selection(s, selection, section, storey, structural_type))
-            total = col.Count
-            indexes = window(total, offset, limit)
-            _check_budget(len(indexes), len(case_list) * points, "barras")
-            forces = res.Bars.Forces
-            stations = [k / (points - 1) for k in range(points)]
-            items = []
-            for i in indexes:
-                bar = s.om.IRobotBar(col.Get(i)).Number
-                by_case = []
-                for c in case_list:
-                    values = [{"x": num(x, 3), **_force_dict(forces.Value(bar, c["number"], x))} for x in stations]
-                    by_case.append({"case": c["number"], "stations": values})
-                items.append({"bar": bar, "by_case": by_case})
-            return {"results_status": status, "cases": case_list, **page(total, offset, limit, items)}
+        return await on_robot(lambda s: _bar_stations(
+            s, cases, selection, section, storey, structural_type, points, limit, offset, stresses=False,
+        ))
 
-        return await on_robot(work)
+    @mcp.tool(name="robot_get_bar_stresses", title="Tensiones en barras", annotations=READ_ONLY)
+    async def robot_get_bar_stresses(
+        cases: Cases,
+        selection: Selection = None,
+        section: SectionFilter = None,
+        storey: StoreyFilter = None,
+        structural_type: StructuralTypeFilter = None,
+        points: Annotated[
+            int, Field(ge=2, le=11, description="Estaciones por barra, equiespaciadas de 0 a 1 (2 = solo extremos).")
+        ] = 3,
+        limit: Limit = 20,
+        offset: Offset = 0,
+    ) -> dict[str, Any]:
+        """Tensiones elásticas de Robot en MPa por barra, caso y estación x (0 a 1).
+
+        Smax/Smin son extremos normales de la sección en cada estación, no de toda la barra.
+        Incluye FXSX (axial), extremos por MY y MZ, ShearY, ShearZ y Torsion.
+        Campos en minúsculas con sufijo _mpa. En casos espectrales el signo no es físico.
+        """
+        return await on_robot(lambda s: _bar_stations(
+            s, cases, selection, section, storey, structural_type, points, limit, offset, stresses=True,
+        ))
 
     @mcp.tool(name="robot_get_bar_deflections", title="Flechas de vigas", annotations=READ_ONLY)
     async def robot_get_bar_deflections(
@@ -267,7 +321,7 @@ def register(mcp: MCPServer) -> None:
         length_m, by_case:[{case, uz_mm, uy_mm, x_uz, l_over_uz, passes?}]}], worst?}. uz es la
         flecha en el eje local z (vertical en vigas), uy la lateral; x_uz la posición relativa
         (0-1) del máximo; l_over_uz = L/|uz|. Es la flecha elástica inmediata con la rigidez del
-        modelo: para la diferida (ACI 24.2.4) multiplica la parte permanente por ξ/(1+50ρ'). Usa
+        modelo. Para la diferida usa robot_check_long_term_deflection con la carga sostenida. Usa
         una combinación de servicio (SLS) o los casos por separado. Para limitarla a vigas, structural_type='BEAM'.
         """
 
@@ -306,6 +360,61 @@ def register(mcp: MCPServer) -> None:
             if worst:
                 out["worst"] = worst  # de esta página
             return out
+
+        return await on_robot(work)
+
+    @mcp.tool(name="robot_check_long_term_deflection", title="Flecha diferida ACI 318-19", annotations=READ_ONLY)
+    async def robot_check_long_term_deflection(
+        sustained_case: Annotated[int, Field(gt=0, description="Caso o combinación SLS con solo la carga sostenida.")],
+        selection: Annotated[str, Field(min_length=1, description="Vigas no preesforzadas, un vano por barra.")],
+        duration_months: Annotated[Literal[3, 6, 12, 60], Field(description="Tabla 24.2.4.1.3. Usa 60 para 5 años o más.")],
+        rho_prime: Annotated[float, Field(ge=0, lt=1, description="As'/(bd) a mitad de vano, fracción común (0.005 = 0.5%).")],
+        limit_ratio: Annotated[float | None, Field(gt=0, allow_inf_nan=False, description="L/n de proyecto para el total sostenido.")] = None,
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ) -> dict[str, Any]:
+        """ACI 318-19 §24.2.4.1 para vanos no preesforzados, sin voladizos, z local vertical.
+
+        Usa la rigidez del modelo. Confirma la fisuración y la fracción sostenida de carga viva.
+        Flecha adicional = inmediata × ξ/(1+50ρ'). El total sostenido suma ambas, sin cargas
+        transitorias. passes compara ese total con el límite indicado, no verifica la tabla 24.2.2.
+        """
+        def work(s: Session) -> dict[str, Any]:
+            res, status = _results(s)
+            case = _sustained_case(s, sustained_case)
+            if not selection.strip():
+                raise ToolError("Selecciona las vigas de un vano.")
+            col = s.structure.Bars.GetMany(bar_selection(s, selection))
+            count = col.Count
+            indexes = window(count, offset, limit)
+            _check_budget(len(indexes), 3, "barras")
+            nodes = s.structure.Nodes
+            factor = _XI[duration_months] / (1 + 50 * rho_prime)
+            deflections = res.Bars.Deflections
+            items = []
+            for i in indexes:
+                bar = s.om.IRobotBar(col.Get(i))
+                length = bar.Length
+                a, b = (s.om.IRobotNode(nodes.Get(n)) for n in (bar.StartNode, bar.EndNode))
+                if length <= 0 or abs(a.Z - b.Z) > 1e-6:
+                    raise ToolError(f"La barra {bar.Number} no es un vano horizontal de longitud positiva.")
+                value = deflections.MaxValue(bar.Number, sustained_case)
+                immediate = abs(value.UZ) * 1000
+                additional = immediate * factor
+                total = immediate + additional
+                row = {
+                    "bar": bar.Number, "length_m": num(length), "x_uz": num(value.PosUZ, 3),
+                    "immediate_mm": num(immediate), "additional_mm": num(additional), "total_sustained_mm": num(total),
+                }
+                if limit_ratio:
+                    allowable = length * 1000 / limit_ratio
+                    row.update(limit_mm=num(allowable), passes=total <= allowable)
+                items.append(row)
+            return {
+                "results_status": status, "case": case, "duration_months": duration_months,
+                "xi": _XI[duration_months], "rho_prime": rho_prime, "lambda_delta": num(factor),
+                "limit_ratio": limit_ratio, **page(count, offset, limit, items),
+            }
 
         return await on_robot(work)
 

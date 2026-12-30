@@ -2,14 +2,19 @@
 
 <!-- mcp-name: io.github.brdz4/robot-mcp -->
 
-Servidor MCP para Autodesk Robot Structural Analysis. Se conecta por COM (RobotOM) al Robot
-que tengas abierto y deja que Claude lea el modelo activo y sus resultados, y que lo modifique
-con ensayo previo (crear, asignar y, con permiso expreso, borrar).
+Servidor MCP para Autodesk Robot Structural Analysis. Conecta Codex, Claude Code y otros
+clientes MCP con el modelo activo mediante COM (RobotOM). Permite consultar los resultados
+y modificar el modelo con ensayo previo.
 
-> **Estado: en pruebas, pero funciona.** Lo he probado en copias de proyectos reales con NEC-15
-> y ACI 318-19 y pasan todas sus pruebas (162 comprobaciones, 156 de ellas contra Robot), pero
-> aún no se ha usado fuera de mi equipo. Trabaja siempre sobre una copia del modelo, revisa el ensayo (`dry_run`) antes de
-> aplicar y comprueba los resultados de diseño a mano. Se agradecen issues y PR.
+**Novedades de 0.3.0** · 55 herramientas, 33 de solo lectura
+
+- Tensiones en barras y flecha diferida.
+- Casos modales, espectros NEC-15 o tabulados, espesores y modelos de cálculo de paneles.
+- Cortante por capacidad, columna fuerte–viga débil, confinamiento, anclajes y cortante interno del nudo.
+
+> **Versión en pruebas.** Las nuevas verificaciones se ensayaron en pórticos temporales
+> en Robot 2026. Trabaja sobre una copia, revisa el ensayo (`dry_run`) antes de aplicar
+> cambios y contrasta los resultados con el ingeniero responsable del proyecto.
 
 Probado con Robot 2026 (39.0.1) en español, Python 3.12, `mcp` 2.3.0 y `pythonnet` 3.2.1,
 contra un pórtico de prueba y la copia de un edificio real.
@@ -74,6 +79,7 @@ Resultados (`results.py`; requieren el modelo calculado):
 |---|---|
 | `robot_get_reactions` | Reacciones por nudo apoyado y caso, y suma por caso (peso, cortante basal) |
 | `robot_get_node_displacements` | Desplazamientos y giros de nudos por caso |
+| `robot_get_bar_stresses` | Tensiones elásticas en MPa por barra, caso y estación. Extremos de la sección, axial, flexión, cortantes y torsión |
 | `robot_get_bar_forces` | Esfuerzos N, V, M, T por barra, caso y estación |
 | `robot_get_result_extremes` | Máximo y mínimo de esfuerzos, reacciones o desplazamientos, con ubicación (barra, piso, sección, caso) |
 | `robot_get_modal_results` | Periodos, masas participantes, acumulados y modo en que se alcanza el 90 % |
@@ -81,7 +87,11 @@ Resultados (`results.py`; requieren el modelo calculado):
 | `robot_get_bar_deflections` | Flecha máxima de cada barra respecto a su cuerda, L/flecha y, si se pide, si cumple L/n |
 | `robot_get_panel_forces` | Máximo y mínimo de MXX, MYY, MXY, NXX… en paneles con elementos finitos, con su nudo |
 
-Verificaciones NEC-SE-DS 2015 (`checks.py`; solo lectura, también en modo `ROBOT_MCP_READ_ONLY`):
+En `robot_get_bar_stresses`, usa por ejemplo `{"selection":"1 9","cases":"1","points":3}`.
+Las estaciones son los extremos y el centro. `smax_mpa` y `smin_mpa` corresponden a cada
+sección muestreada. La compresión axial es positiva. No se obtiene una envolvente continua.
+
+Verificaciones NEC-SE-DS 2015 y ACI 318-19 (solo lectura, también en modo `ROBOT_MCP_READ_ONLY`):
 
 | Herramienta | Qué verifica |
 |---|---|
@@ -89,20 +99,195 @@ Verificaciones NEC-SE-DS 2015 (`checks.py`; solo lectura, también en modo `ROBO
 | `robot_check_p_delta` | Índice de estabilidad Qi = Pi·Δi/(Vi·hi) por piso (§6.3.8) |
 | `robot_check_base_shear` | Cortante dinámico ≥ 80 % u 85 % del estático, y factor de ajuste (§6.2.2) |
 | `robot_check_irregularities` | Irregularidad torsional, piso flexible y masa (§5.2) |
+| `robot_check_long_term_deflection` | Flecha inmediata, adicional y total bajo carga sostenida en mm (ACI 318-19 §24.2.4.1) |
 | `robot_check_rc_members` | Cuantías ACI 318-19 de vigas y columnas rectangulares de hormigón (`design.py`): As superior e inferior, ρ de columna por flexocompresión biaxial y Av/s de estribos |
+| `robot_check_capacity_shear` | Cortante por capacidad en vigas y columnas, Av/s requerido y límite de sección (ACI 318-19 §§18.6.5 y 18.7.6) |
+| `robot_check_strong_column_weak_beam` | Columna fuerte–viga débil en ambos sentidos de cada plano del nudo (ACI 318-19 §18.7.3.2) |
+| `robot_check_confinement` | Longitud, separación, soporte lateral y cuantía de estribos rectangulares en columnas y nudos. Longitud y separaciones en vigas |
+| `robot_check_anchorage` | Barras de viga pasantes y ganchos de 90° en nudos, con desarrollo en tracción y compresión |
+| `robot_check_joint_shear` | Cortante interno del nudo, área efectiva, resistencia y demanda por plano y sentido |
+
+Ejemplo de `robot_check_long_term_deflection` para una viga de hormigón armado sin preesfuerzo
+
+```json
+{"selection":"9","sustained_case":1,"duration_months":60,"rho_prime":0.005,"limit_ratio":240}
+```
+
+Usa un caso estático lineal o una combinación SLS lineal con la parte sostenida de las cargas
+de servicio. Comprueba los factores, la rigidez efectiva del modelo y que cada barra sea un
+vano horizontal completo con z local vertical. Excluye voladizos. Agrupa vigas con igual
+ρ′ = As′/(bd) a mitad de vano, en fracción. Para 3, 6, 12 y 60 meses (60 representa 5 años
+o más), ξ vale 1, 1.2, 1.4 y 2 según la tabla 24.2.4.1.3. La flecha adicional es la
+inmediata multiplicada por ξ/(1+50ρ′). El límite opcional L/n se compara con la suma de ambas.
+El ejemplo usa L/240 como criterio de proyecto. La tabla 24.2.2 requiere distinguir las
+cargas transitorias y el momento de instalación de los elementos no estructurales.
 
 En `robot_check_rc_members` se pasan las combinaciones últimas, y f'c y fy son datos del
 proyecto. Las columnas se resuelven por compatibilidad de deformaciones con las barras
 repartidas en el perímetro y la flexión biaxial por el contorno lineal Mx/φMnx + My/φMny ≤ 1,
-que es conservador. Los momentos se toman en los nudos, no a la cara del apoyo. No incluye
-diseño por capacidad (cortante por momentos probables, columna fuerte-viga débil) ni esbeltez.
-Las secciones que no son rectangulares de hormigón, como las dobles T prefabricadas, se omiten.
+que es conservador. Los momentos se toman en los nudos. El cálculo de cuantías omite las
+secciones no rectangulares y no verifica esbeltez.
 
 R, los factores de escala de cada caso sísmico y el cortante estático (o su coeficiente) son
 datos del proyecto que aporta quien llama: las herramientas aplican la fórmula, no eligen esos
 valores. No sustituyen la revisión de un ingeniero responsable.
 
-Escritura (`writes.py`):
+### Diseño por capacidad
+
+Las dos herramientas de `capacity.py` leen resultados vigentes y usan **acero colocado**.
+Los ejemplos corresponden al pórtico sintético de `tests/checks_test.py`. Indica las ULS
+lineales que cubran ambos signos de cada eje y los extremos de carga axial. Se exige al
+menos una combinación con componente sísmica directa. Se admiten barras rectangulares de
+hormigón con ejes locales paralelos a los globales, sin articulaciones ni excentricidades.
+Las vigas deben ser horizontales con z local hacia arriba y las columnas verticales.
+`cover_cm` mide hasta el centro del acero longitudinal.
+
+**Cortante de viga** con `robot_check_capacity_shear`
+
+```json
+{
+  "bar": 9, "cases": "6to9", "fc_mpa": 28, "fy_mpa": 420, "fyt_mpa": 420,
+  "cover_cm": 6, "start_face_cm": 20, "end_face_cm": 20, "phi_shear": 0.75,
+  "reinforcement": {
+    "start": {"top_cm2": 12, "bottom_cm2": 8},
+    "end": {"top_cm2": 10, "bottom_cm2": 7},
+    "wu_kn_m": 15
+  }
+}
+```
+
+- Una barra por vano. Las distancias se miden desde cada nudo hasta la cara del apoyo.
+  Se suman los Mpr de signo opuesto, en magnitud, se divide por la luz libre y se superpone
+  la reacción de la carga uniforme mayorada. Incluye en `wu_kn_m` el efecto sísmico vertical
+  aplicable. Se supone flexión simple con dos capas de acero. No usar con cargas puntuales.
+- Para la columna 1 cambia las distancias a 0 y 25 cm y usa
+  `"reinforcement":{"total_cm2":24,"bars_per_face":3}`. Barras iguales y equidistantes,
+  incluyendo esquinas. Se busca el máximo Mpr en el intervalo de Pu de cada cara para
+  ambos ejes, sin aplicar la reducción opcional por las vigas.
+- Mpr usa 1,25fy y φ=1 por compatibilidad de deformaciones. Gobierna el mayor entre Ve y
+  el cortante de análisis en las caras. Se toma Vc=0 conservadoramente. Elige el φ de cortante
+  según §21.2. `within_section_limit` verifica el límite de la sección. El Av/s en cm²/m
+  requiere revisar por separado ramas, espaciamiento y confinamiento.
+
+**Nudo** con `robot_check_strong_column_weak_beam`
+
+```json
+{
+  "node": 5, "cases": "6to9", "fc_mpa": 28, "fy_mpa": 420,
+  "beams": [
+    {"bar": 9, "top_cm2": 12, "bottom_cm2": 8, "cover_cm": 6},
+    {"bar": 12, "top_cm2": 12, "bottom_cm2": 8, "cover_cm": 6}
+  ],
+  "columns": [
+    {"bar": 1, "total_cm2": 24, "bars_per_face": 3, "cover_cm": 6, "face_cm": 25},
+    {"bar": 5, "total_cm2": 24, "bars_per_face": 3, "cover_cm": 6, "face_cm": 25}
+  ]
+}
+```
+
+Incluye todas las barras conectadas y el acero de losa efectivo en tracción cuando corresponda.
+La zona comprimida se modela rectangular. En las columnas `face_cm` ubica la sección donde se
+lee Pu. Se toma el menor Mnc de cada columna entre las ULS, incluso si gobiernan casos distintos.
+`top_on_side` identifica el lado del eje global con tracción superior (+1 o −1).
+Se comprueba ΣMnc ≥ 1,2·ΣMnb con fy nominal, sin φ ni excepciones de cubierta.
+La jerarquía de resistencias es independiente del cortante interno y de los anclajes.
+Queda fuera la amplificación NEC-SE-HM §4.3.2.
+
+Referencias de cálculo en [ACI 318-19, capítulo 18](https://www.ocf.berkeley.edu/~chiep/wp-content/uploads/2024/01/CE-123-ACI-318-19.pdf#page=305)
+y [NEC-SE-HM §4.3.3](https://www.cicp-ec.com/documentos/NEC_2015/NEC_SE_HM_Hormigon_Armado.pdf#page=60).
+En las dos herramientas de capacidad se exige 1–3 % de acero longitudinal en columnas.
+
+### Confinamiento y nudos
+
+Las tres herramientas de `detailing.py` son de lectura. Usa estas comprobaciones para pórticos
+especiales monolíticos, con barras de Robot completas, rectangulares, centradas y alineadas
+con los ejes globales. Se supone hormigón de peso normal y acero longitudinal grado 420
+sin recubrimiento epóxico. Los ejemplos usan datos sintéticos. Indica dimensiones del detalle
+en **mm**, distancias de los nudos a las caras en **cm** y áreas de acero en **cm²**.
+
+**Confinamiento** con `robot_check_confinement`, §§18.6.4, 18.7.5 y 18.8.3 de ACI y §§4.2.8
+y 4.3.4 de NEC-SE-HM.
+
+```json
+{
+  "bar": 1, "cases": "6to9", "fc_mpa": 28, "start_face_cm": 0, "end_face_cm": 25,
+  "hoops": {
+    "db_min_mm": 20, "db_max_mm": 20, "tie_mm": 10, "spacing_mm": 80,
+    "first_mm": 40, "length_mm": 500, "outside_mm": 120, "lateral_support": true,
+    "cover_mm": 40, "legs_y": 4, "legs_z": 4, "hx_mm": 140,
+    "perimeter_bars": 8, "supported_bars": 8, "fyt_mpa": 420, "joint_spacing_mm": 80
+  }
+}
+```
+
+Robot entrega la sección y el axial de las ULS en las dos caras. Se usa la mayor compresión.
+Las ramas se cuentan en la dirección local indicada y el ancho del núcleo se mide en la perpendicular.
+Se aplica el límite NEC de 100 mm en la zona confinada de columna. Para el nudo se mantienen
+las mismas ramas y se verifica el área completa sin reducción. Omitir `joint_spacing_mm`
+deja sin comprobar el nudo. Si cambia la columna, comprueba los dos tramos por separado.
+
+Para la viga 9 del ejemplo de cortante, usa 20 cm en ambas caras y sustituye `hoops` por
+
+```json
+{
+  "db_min_mm": 20, "tie_mm": 10, "spacing_mm": 100, "first_mm": 50,
+  "length_mm": 1000, "outside_mm": 200, "d_mm": 440, "hx_mm": 180, "lateral_support": true
+}
+```
+
+Indica el detalle más desfavorable de ambos extremos. Confirma en planos el soporte lateral,
+los ganchos sísmicos y la alternancia de amarres antes de indicar `lateral_support=true`.
+Para vigas de 800 mm de canto o más indica también `side_spacing_mm`. La verificación
+presupone regiones extremas ordinarias sin empalmes, discontinuidades ni rótulas interiores.
+Contrasta además el Av/s por cortante con `robot_check_capacity_shear`.
+
+**Anclajes** con `robot_check_anchorage`, §§18.8.2, 18.8.5 y 25.4.9 de ACI y §4.2.7 de NEC-SE-HM.
+
+```json
+{
+  "node": 5, "beam": 9, "db_mm": 14, "fc_mpa": 28,
+  "hook": {"projection_mm": 360, "outside_radius_mm": 56, "tail_mm": 168,
+           "far_core_mm": 360, "bent_in_core": true}
+}
+```
+
+Mide la proyección hasta la tangente exterior del doblez. Debe llegar a la cara opuesta del
+núcleo confinado. Para compresión solo cuenta el tramo recto hasta el inicio del doblez.
+Repite por diámetro y detalle. Para una barra continua sin doblez omite `hook`. Se exige
+una viga opuesta y se verifica el canto del nudo frente a 20 diámetros y la mitad del mayor
+canto de viga del plano. No se evalúan cabezas mecánicas ni terminaciones rectas.
+
+**Cortante interno** con `robot_check_joint_shear`, §§15.2.8, 15.4.2.4, 18.8.4 y 21.2.4.4 de ACI.
+
+```json
+{
+  "node": 5, "fc_mpa": 28,
+  "beams": [
+    {"bar": 9, "top_cm2": 12, "bottom_cm2": 8, "cover_cm": 6},
+    {"bar": 12, "top_cm2": 12, "bottom_cm2": 8, "cover_cm": 6}
+  ],
+  "column_shears": [
+    {"axis": "X", "top_positive_kn": 70, "top_negative_kn": 70, "transverse_detail": false},
+    {"axis": "Y", "top_positive_kn": 70, "top_negative_kn": 70, "transverse_detail": false}
+  ]
+}
+```
+
+Incluye el acero colocado y la contribución efectiva de losa en tracción. Para cada eje,
+`top_positive_kn` y `top_negative_kn` corresponden al lado de la viga con tracción superior.
+Aporta el Vcol en equilibrio con los Mpr de cada mecanismo. El signo es positivo si se opone
+a la resultante de las vigas. La envolvente elástica de Robot no determina por sí sola ese Vcol.
+En vigas sin axial se calcula Vu = |Σ(1,25fy·As) − Vcol|. La resistencia usa φ=0,85 y la
+tabla 18.8.4.3 en SI. Se reconoce continuidad por miembros opuestos en el modelo, sin
+acreditar prolongaciones equivalentes. Para considerar el confinamiento transversal hacen falta
+dos vigas opuestas con ancho suficiente y confirmar su prolongación y armado con
+`transverse_detail=true`. Comprueba también los estribos del nudo.
+
+Fuentes de los criterios en [ACI 318-19, capítulo 18](https://www.ocf.berkeley.edu/~chiep/wp-content/uploads/2024/01/CE-123-ACI-318-19.pdf#page=313)
+y [NEC-SE-HM, capítulo 4](https://www.cicp-ec.com/documentos/NEC_2015/NEC_SE_HM_Hormigon_Armado.pdf#page=54).
+El ingeniero responsable debe revisar hipótesis y resultados antes de aprobar el diseño.
+
+### Escritura (`writes.py`)
 
 | Herramienta | Qué hace |
 |---|---|
@@ -112,10 +297,14 @@ Escritura (`writes.py`):
 | `robot_assign_section` | Asigna una sección a barras |
 | `robot_define_support` | Crea o redefine un tipo de apoyo rígido |
 | `robot_assign_support` | Asigna un apoyo a nudos |
+| `robot_create_modal_case` | Crea una base modal con el número de modos solicitado, masa propia y amortiguamiento del 5 % |
+| `robot_create_spectral_case` | Crea un caso sísmico X o Y con espectro NEC-SE-DS 2015 o una tabla de periodo y aceleración |
 | `robot_create_load_case` | Crea un caso simple estático |
 | `robot_add_loads` | Añade peso propio, fuerzas en nudos, cargas repartidas en barras o cargas superficiales en paneles |
 | `robot_create_combinations` | Crea combinaciones manuales con sus factores |
 | `robot_create_nec_combinations` | Genera y crea las combinaciones LRFD de la NEC-SE-CG §3.4.3 (y D+L de servicio) a partir de los casos D, L, Lr, W, Ex y Ey; `seismic_scale_x/y` aplica la escala del espectro cuando va en las combinaciones (p. ej. I·g/R) |
+| `robot_define_panel_thickness` | Define un espesor homogéneo constante en cm con un material existente |
+| `robot_define_panel_calc_model` | Define una lámina de elementos finitos o un panel de reparto en una o dos direcciones, con diafragma opcional |
 | `robot_create_panel` | Crea un panel plano por su contorno, con espesor y modelo de cálculo existentes |
 | `robot_delete_elements` | Borra barras, nudos, paneles o casos y combinaciones |
 | `robot_delete_loads` | Borra cargas de un caso por su índice en `robot_list_loads` |
@@ -136,9 +325,43 @@ Reglas de toda escritura:
    incoherente: no borra nudos que usan barras, casos que usa una combinación que se queda, ni
    las cargas que Robot genera al repartir paneles.
 
-No incluye: casos modales o espectrales (el espectro se define en Robot), espesores ni
-modelos de cálculo de panel nuevos, ni secciones que no sean rectangulares de hormigón. Eso se
-hace en Robot.
+### Análisis espectral y paneles
+
+Ejemplo de ensayo con **datos sintéticos**. Crea primero una base con `robot_create_modal_case`
+y `{"name":"Modos","modes":12}`. Tras aplicar el caso modal, llama a `robot_create_spectral_case`
+una vez por eje, cambiando el nombre y la dirección.
+
+```json
+{
+  "name": "Ex",
+  "direction": "X",
+  "nec": {
+    "soil": "D", "z": 0.4, "fa": 1.2, "fd": 1.2, "fs": 1.5,
+    "eta": 2.48, "short_branch": true, "scale": 0.125
+  }
+}
+```
+
+- [NEC-SE-DS §3.3.1](https://www.habitatyvivienda.gob.ec/wp-content/uploads/2023/03/2.-NEC-SE-DS-Peligro-Sismico-parte-1.pdf#page=39).
+  El usuario proporciona los coeficientes de sitio. El ensayo incluye T0, Tc y la tabla cada
+  0,05 s con ambos quiebres hasta `max_period_s` (4 s por defecto). Verifica que cubra todos
+  los periodos del modelo. La rama ascendente es para modos superiores con T < T0. Si el
+  fundamental está en ese intervalo, revisa por separado su ordenada de meseta.
+- El espectro usa 5 % de amortiguamiento y CQC. Se convierte de g a m/s² con 9,80665.
+  Usa `scale=1` para el elástico o I/(R·ΦP·ΦE) para el reducido. Si ya está reducido,
+  deja las escalas de las combinaciones en 1. Para una tabla propia sustituye `nec` por
+  `"points_s_m_s2":[[0,1],[1,1],[4,0.25]]`. El suelo F requiere un estudio de sitio.
+- La API de Robot 2026 puede devolver cero puntos al releer un espectro. Con
+  `points_verified=before_save_only` se contrastó cada punto antes de guardar los parámetros
+  y se releyeron nombre, dirección, ejes y amortiguamiento. Comprueba la curva en Robot.
+- Revisa la masa reactiva y la excentricidad accidental. Las herramientas no convierten
+  cargas en masas ni configuran la excentricidad. Después de calcular verifica la participación
+  modal y el cortante basal con `robot_get_modal_results` y `robot_check_base_shear`.
+- Para `robot_create_panel` pasa los nombres de las etiquetas nuevas como `thickness` y
+  `calc_model`. Elige `load_transfer` entre `ANALYTICAL_FINITE_ELEMENTS`, `SIMPLIFIED_ONE_WAY`
+  y `SIMPLIFIED_TWO_WAY`, y `diaphragm` entre `NONE`, `RIGID` y `FLEXIBLE`.
+  No se sobrescriben etiquetas ni se cambian paneles existentes. Los espesores ortótropos
+  y las secciones distintas de las rectangulares de hormigón se definen en Robot.
 
 Unidades: m, cm, cm², cm⁴, MPa, kN/m³; resultados y cargas en kN, kN/m, kN·m, mm, rad y t.
 Las listas largas están paginadas (`limit`, `offset`).
@@ -149,7 +372,7 @@ Las listas largas están paginadas (`limit`, `offset`).
 |---|---|
 | `ROBOT_INTEROP_DLL` | Ruta de `Interop.RobotOM.dll` si no está en la instalación estándar |
 | `ROBOT_MCP_AUTOSTART=1` | El servidor arranca Robot si no está abierto (por defecto no lo hace) |
-| `ROBOT_MCP_READ_ONLY=1` | No registra las herramientas de escritura, cálculo ni guardado (quedan 26) |
+| `ROBOT_MCP_READ_ONLY=1` | No registra las herramientas de escritura, cálculo ni guardado (quedan 33) |
 | `ROBOT_MCP_TIMEOUT` | Segundos de espera por llamada (120) |
 | `ROBOT_MCP_STARTUP_GRACE` | Segundos que debe llevar abierto Robot antes de conectar (40) |
 
@@ -189,7 +412,9 @@ rechazos (duplicados, números existentes, resultados vigentes) y que Robot no p
 
 Prueba de las verificaciones NEC, con Robot **cerrado**: añade al pórtico dos casos laterales
 de valor conocido (uno asimétrico, que provoca torsión) y compara cada verificación con la
-misma cuenta hecha a partir de las herramientas de lectura (26 comprobaciones, ~1 min).
+misma cuenta hecha a partir de las herramientas de lectura. También prueba cortante por capacidad
+y jerarquía del nudo con cuatro combinaciones sísmicas y dos armados distintos. Comprueba
+confinamiento, anclajes y cortante interno en esquina, cubierta y nudo interior.
 
 `tests\make_fixture.py` crea ese pórtico en el Robot abierto, pero **reemplaza el proyecto
 activo**: no lo ejecutes con un modelo real sin guardar.
@@ -221,12 +446,18 @@ losa) y la reacción total de 400 kN (8 comprobaciones, ~1 min).
 Prueba de las herramientas añadidas el 2026-11-12, con Robot **cerrado**, sobre el pórtico con
 su losa de elementos finitos. Crea las combinaciones NEC y las relee. Comprueba:
 
+- Tensiones en viga y columna frente a N/A, M/W y 1.5V/A.
+- Flecha diferida a 3 meses y 5 años, rechazo de combinación última y de barra vertical.
 - La flecha de D+L es la suma de las de D y L.
 - Los momentos de la losa salen con ambos signos.
 - El As de la viga coincide con el cálculo a mano a partir de `robot_get_bar_forces`.
 - La columna queda con la cuantía mínima.
 - Un panel nuevo con 3 kN/m² eleva la reacción a 420 kN.
-- Cada borrado y cada rechazo funcionan (33 comprobaciones, ~2 min).
+- Cada borrado y cada rechazo funcionan (49 comprobaciones, ~2 min).
+
+Con Robot cerrado, `.venv\Scripts\python.exe tests\spectral_test.py` crea un pórtico temporal,
+define una segunda losa, calcula los casos modales y espectrales y contrasta las direcciones
+de reacción y la proporcionalidad del cortante al duplicar la aceleración. Cierra sin guardar.
 
 ## Evaluación
 
@@ -346,9 +577,8 @@ valían; si se quiere repetir, hay que generar preguntas nuevas sobre el estado 
   grande (crear barras recorre todas las existentes, ~4 ms por barra). La escritura solo se ha
   probado sobre el pórtico de prueba, nunca sobre un modelo real.
 
-## Siguientes fases
+## Fases implementadas
 
-1. Resultados que faltan: tensiones; flecha diferida (ACI 24.2.4).
-2. Escritura que falta: espectro y casos sísmicos, espesores y modelos de cálculo de panel.
-3. Diseño: cortante por capacidad y nudo columna fuerte-viga débil (ACI 18), secciones
-   prefabricadas (dobles T).
+1. Tensiones y flecha diferida.
+2. Análisis modal y espectral, espesores y modelos de cálculo de panel.
+3. Cortante por capacidad, columna fuerte–viga débil, confinamiento, anclajes y cortante interno del nudo.
