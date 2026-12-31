@@ -6,10 +6,9 @@ Servidor MCP para Autodesk Robot Structural Analysis. Conecta Codex, Claude Code
 clientes MCP con el modelo activo mediante COM (RobotOM). Permite consultar los resultados
 y modificar el modelo con ensayo previo.
 
-**Versión del repositorio** · 62 herramientas, 35 de solo lectura
+**Versión 0.4.0** · 62 herramientas, 35 de solo lectura
 
-Las fases 4 y 6 se ejecutan desde el código de este repositorio. La instalación desde
-PyPI depende de la última versión publicada.
+Las fases 4 y 6 están incluidas a partir de la versión 0.4.0.
 
 - Fase 4. Masas, diafragmas, sismo estático, torsión accidental, ajuste y revisión sísmica.
 - Fase 6. Auditoría de pórticos y equilibrio global.

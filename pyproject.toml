@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "robot-structural-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "MCP server for Autodesk Robot Structural Analysis with modal and spectral analysis, NEC-15 checks and ACI 318-19 design"
 readme = "README.md"
 license = "Apache-2.0"

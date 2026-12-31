@@ -3,7 +3,7 @@
   "name": "io.github.brdz4/robot-mcp",
   "title": "Robot Structural Analysis",
   "description": "Autodesk Robot Structural Analysis with modal analysis, NEC-15 spectra and ACI 318-19 design",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "repository": {
     "url": "https://github.com/brdz4/robot-mcp",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "robot-structural-mcp",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "transport": {
         "type": "stdio"
       }
